@@ -1,0 +1,14 @@
+{
+  "Records": [
+    {
+      "eventSource": "aws:kinesis",
+      "eventID": "shardId-000000000000:123",
+      "kinesis": {
+        "partitionKey": "Red",
+        "sequenceNumber": "123",
+        "data": "eyJkYXRhc2V0IjogInZlaGljbGUiLCAiY29sbGVjdGVkX2F0IjogIjIwMjYtMTEtMjlUMTQ6MDA6MDUuMDAwWiIsICJzb3VyY2VfdXBkYXRlZF9hdCI6ICIyMDI2LTExLTI5VDA5OjAwOjAwLTA1OjAwIiwgInBheWxvYWQiOiB7ImlkIjogImRlbW8tdmVoaWNsZS0wMDEiLCAibGFiZWwiOiAiREVNTyIsICJsYXRpdHVkZSI6IDQyLjM2LCAibG9uZ2l0dWRlIjogLTcxLjA2LCAiYmVhcmluZyI6IG51bGwsICJzcGVlZCI6IG51bGwsICJkaXJlY3Rpb25faWQiOiBudWxsLCAiY3VycmVudF9zdGF0dXMiOiAiSU5fVFJBTlNJVF9UTyIsICJjdXJyZW50X3N0b3Bfc2VxdWVuY2UiOiBudWxsLCAib2NjdXBhbmN5X3N0YXR1cyI6IG51bGwsICJyZXZlbnVlX3N0YXR1cyI6IG51bGwsICJjYXJyaWFnZXMiOiBudWxsLCAicm91dGVfaWQiOiAiUmVkIiwgInRyaXBfaWQiOiAiZGVtby10cmlwIiwgInN0b3BfaWQiOiBudWxsLCAicm91dGVfbmFtZSI6ICJSZWQgTGluZSIsICJ0cmlwX2hlYWRzaWduIjogIkRlbW8gZGVzdGluYXRpb24iLCAic3RvcF9uYW1lIjogbnVsbH19",
+        "approximateArrivalTimestamp": 1795960805
+      }
+    }
+  ]
+}

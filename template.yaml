@@ -1,0 +1,151 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: The Clouders - vehicle ingestion MVP
+Parameters:
+  ApiKeyParameter:
+    Type: String
+    Default: /theclouders/mbta/api-key
+    AllowedPattern: '/[A-Za-z0-9_./-]+'
+  RouteIds:
+    Type: String
+    Default: Red,Orange,1
+  ScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+Resources:
+  RawBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireRawAfter30Days
+            Prefix: raw/
+            Status: Enabled
+            ExpirationInDays: 30
+      Tags:
+        - Key: Project
+          Value: TheClouders
+  Stream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      ShardCount: 1
+      RetentionPeriodHours: 24
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: alias/aws/kinesis
+      Tags:
+        - Key: Project
+          Value: TheClouders
+  CollectorLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-collector'
+      RetentionInDays: 7
+  CollectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CollectorOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${RawBucket.Arn}/raw/*'
+              - Effect: Allow
+                Action: kinesis:PutRecords
+                Resource: !GetAtt Stream.Arn
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameter}'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt CollectorLogs.Arn
+  Collector:
+    Type: AWS::Serverless::Function
+    DependsOn: CollectorLogs
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-collector'
+      CodeUri: producer/
+      Handler: handler.lambda_handler
+      Runtime: python3.12
+      Timeout: 55
+      MemorySize: 256
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt CollectorRole.Arn
+      Environment:
+        Variables:
+          API_KEY_PARAMETER: !Ref ApiKeyParameter
+          RAW_BUCKET: !Ref RawBucket
+          STREAM_NAME: !Ref Stream
+          ROUTE_IDS: !Ref RouteIds
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+        MaximumEventAgeInSeconds: 60
+      Tags:
+        Project: TheClouders
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default'
+      Policies:
+        - PolicyName: InvokeCollector
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt Collector.Arn
+  Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${AWS::StackName}-vehicles'
+      ScheduleExpression: rate(1 minute)
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      State: !Ref ScheduleState
+      Target:
+        Arn: !GetAtt Collector.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"dataset":"vehicle"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+          MaximumEventAgeInSeconds: 60
+Outputs:
+  RawBucketName:
+    Value: !Ref RawBucket
+  StreamName:
+    Value: !Ref Stream
+  StreamArn:
+    Value: !GetAtt Stream.Arn
+  CollectorName:
+    Value: !Ref Collector
+  ScheduleName:
+    Value: !Ref Schedule
