@@ -3,5 +3,11 @@
 !.env.example
 __pycache__/
 .aws-sam/
+.ruff_cache/
+.uv-cache/
+.uv-python/
+.venv/
+template.console.json
+collector.zip
 response.json
 sample_data/*.live.json

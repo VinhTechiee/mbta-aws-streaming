@@ -1,0 +1,31 @@
+{
+  "history_keys": [
+    [
+      "demo-vehicle-001",
+      "2026-11-29T14:02:00.000Z"
+    ],
+    [
+      "demo-vehicle-001",
+      "2026-11-29T14:03:00.000Z"
+    ],
+    [
+      "demo-vehicle-001",
+      "2026-11-29T14:04:00.000Z"
+    ],
+    [
+      "demo-vehicle-002",
+      "2026-11-29T14:03:00.000Z"
+    ]
+  ],
+  "latest_collected_at": {
+    "demo-vehicle-001": "2026-11-29T14:04:00.000Z",
+    "demo-vehicle-002": "2026-11-29T14:03:00.000Z"
+  },
+  "partial_batch_response": {
+    "batchItemFailures": [
+      {
+        "itemIdentifier": "205"
+      }
+    ]
+  }
+}

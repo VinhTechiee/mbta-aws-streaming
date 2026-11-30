@@ -1,24 +1,56 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: The Clouders - vehicle ingestion MVP
+Description: TheClouders vehicle collector archives each MBTA response before streaming records in the approved Sydney project.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    must:
+      - Pin the dedicated TheClouders account and verify it with STS before artifact uploads or deployment.
+      - Keep all collector resources scoped to the dedicated Sydney stack.
+    ref:
+      - at: docs/runbook.md
+        has: Deployment, failure handling, and replay
 Parameters:
+  TheCloudersAccountId:
+    Type: String
+    Description: Account allowlist for the dedicated TheClouders project.
+    AllowedValues: ['UNCONFIRMED']
+    ConstraintDescription: Use the confirmed TheClouders account pinned in this template.
   ApiKeyParameter:
     Type: String
     Default: /theclouders/mbta/api-key
-    AllowedPattern: '/[A-Za-z0-9_./-]+'
+    AllowedPattern: '/theclouders/mbta/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*'
   RouteIds:
     Type: String
     Default: Red,Orange,1
+    AllowedPattern: '[^,\s]+(,[^,\s]+)*'
   ScheduleState:
     Type: String
     Default: DISABLED
     AllowedValues: [ENABLED, DISABLED]
+Rules:
+  ConfirmProjectAccount:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref TheCloudersAccountId, 'UNCONFIRMED']]
+        AssertDescription: The dedicated TheClouders account must be confirmed before deployment.
+Conditions:
+  InTheCloudersProject: !And
+    - !Equals [!Ref AWS::AccountId, !Ref TheCloudersAccountId]
+    - !Equals [!Ref AWS::Region, ap-southeast-2]
+    - !Equals [!Ref AWS::StackName, theclouders-mbta-dev]
 Resources:
   RawBucket:
     Type: AWS::S3::Bucket
+    Condition: InTheCloudersProject
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Dedicated raw MBTA archive named by stack, account, and Region.
+        must: [Preserve archived objects and keep public access blocked.]
     Properties:
+      BucketName: !Sub '${AWS::StackName}-${AWS::AccountId}-${AWS::Region}-raw'
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         IgnorePublicAcls: true
@@ -28,19 +60,57 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
       LifecycleConfiguration:
         Rules:
           - Id: ExpireRawAfter30Days
             Prefix: raw/
             Status: Enabled
             ExpirationInDays: 30
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+          - Id: RemoveExpiredDeleteMarkers
+            Prefix: raw/
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
       Tags:
         - Key: Project
           Value: TheClouders
+        - Key: Workload
+          Value: MBTA
+  RawBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: InTheCloudersProject
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref RawBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt RawBucket.Arn
+              - !Sub '${RawBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
   Stream:
     Type: AWS::Kinesis::Stream
+    Condition: InTheCloudersProject
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Dedicated vehicle stream for the Member 2 consumer.
+        must: [Coordinate stream replacement with Member 2.]
     Properties:
+      Name: !Sub '${AWS::StackName}-vehicles'
       ShardCount: 1
+      StreamModeDetails:
+        StreamMode: PROVISIONED
       RetentionPeriodHours: 24
       StreamEncryption:
         EncryptionType: KMS
@@ -48,14 +118,37 @@ Resources:
       Tags:
         - Key: Project
           Value: TheClouders
+        - Key: Workload
+          Value: MBTA
   CollectorLogs:
     Type: AWS::Logs::LogGroup
+    Condition: InTheCloudersProject
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stack-owned log group with bounded retention.
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-collector'
       RetentionInDays: 7
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
   CollectorRole:
     Type: AWS::IAM::Role
+    Condition: InTheCloudersProject
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Dedicated execution role for the collector Lambda.
+        must: ['Scope data access to the MBTA archive prefix, stream, logs and key parameter.']
     Properties:
+      Path: /theclouders/mbta/
+      RoleName: !Sub '${AWS::StackName}-collector-role'
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -69,7 +162,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: s3:PutObject
-                Resource: !Sub '${RawBucket.Arn}/raw/*'
+                Resource: !Sub '${RawBucket.Arn}/raw/vehicle/*'
               - Effect: Allow
                 Action: kinesis:PutRecords
                 Resource: !GetAtt Stream.Arn
@@ -78,10 +171,15 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameter}'
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
-                Resource: !GetAtt CollectorLogs.Arn
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CollectorLogs}:log-stream:*'
   Collector:
     Type: AWS::Serverless::Function
+    Condition: InTheCloudersProject
     DependsOn: CollectorLogs
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Polls the MBTA vehicle API and archives each page before publishing records.
+        must: [Preserve the Member 2 vehicle record contract.]
     Properties:
       FunctionName: !Sub '${AWS::StackName}-collector'
       CodeUri: producer/
@@ -97,14 +195,45 @@ Resources:
           RAW_BUCKET: !Ref RawBucket
           STREAM_NAME: !Ref Stream
           ROUTE_IDS: !Ref RouteIds
-      EventInvokeConfig:
-        MaximumRetryAttempts: 0
-        MaximumEventAgeInSeconds: 60
       Tags:
         Project: TheClouders
+        Workload: MBTA
+  CollectorEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Condition: InTheCloudersProject
+    Properties:
+      FunctionName: !Ref Collector
+      Qualifier: '$LATEST'
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 60
+  CollectorScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Condition: InTheCloudersProject
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Dedicated schedule group for the scheduler role trust policy.
+    Properties:
+      Name: !Sub '${AWS::StackName}-vehicles'
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
   SchedulerRole:
     Type: AWS::IAM::Role
+    Condition: InTheCloudersProject
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Dedicated role for EventBridge Scheduler to invoke the collector.
+        must: [Scope trust to the schedule group and account and access to the collector.]
     Properties:
+      Path: /theclouders/mbta/
+      RoleName: !Sub '${AWS::StackName}-scheduler-role'
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -114,8 +243,8 @@ Resources:
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
-              ArnLike:
-                aws:SourceArn: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default'
+              ArnEquals:
+                aws:SourceArn: !GetAtt CollectorScheduleGroup.Arn
       Policies:
         - PolicyName: InvokeCollector
           PolicyDocument:
@@ -126,8 +255,11 @@ Resources:
                 Resource: !GetAtt Collector.Arn
   Schedule:
     Type: AWS::Scheduler::Schedule
+    Condition: InTheCloudersProject
+    DependsOn: CollectorEventInvokeConfig
     Properties:
       Name: !Sub '${AWS::StackName}-vehicles'
+      GroupName: !Ref CollectorScheduleGroup
       ScheduleExpression: rate(1 minute)
       FlexibleTimeWindow: {Mode: 'OFF'}
       State: !Ref ScheduleState
@@ -140,12 +272,20 @@ Resources:
           MaximumEventAgeInSeconds: 60
 Outputs:
   RawBucketName:
+    Condition: InTheCloudersProject
     Value: !Ref RawBucket
   StreamName:
+    Condition: InTheCloudersProject
     Value: !Ref Stream
   StreamArn:
+    Condition: InTheCloudersProject
     Value: !GetAtt Stream.Arn
   CollectorName:
+    Condition: InTheCloudersProject
     Value: !Ref Collector
   ScheduleName:
+    Condition: InTheCloudersProject
     Value: !Ref Schedule
+  ScheduleGroupName:
+    Condition: InTheCloudersProject
+    Value: !Ref CollectorScheduleGroup
