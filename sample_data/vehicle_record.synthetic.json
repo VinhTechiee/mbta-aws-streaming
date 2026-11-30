@@ -1,0 +1,25 @@
+{
+  "dataset": "vehicle",
+  "collected_at": "2026-11-29T14:00:05.000Z",
+  "source_updated_at": "2026-11-29T09:00:00-05:00",
+  "payload": {
+    "id": "demo-vehicle-001",
+    "label": "DEMO",
+    "latitude": 42.36,
+    "longitude": -71.06,
+    "bearing": null,
+    "speed": null,
+    "direction_id": null,
+    "current_status": "IN_TRANSIT_TO",
+    "current_stop_sequence": null,
+    "occupancy_status": null,
+    "revenue_status": null,
+    "carriages": null,
+    "route_id": "Red",
+    "trip_id": "demo-trip",
+    "stop_id": null,
+    "route_name": "Red Line",
+    "trip_headsign": "Demo destination",
+    "stop_name": null
+  }
+}

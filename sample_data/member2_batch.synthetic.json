@@ -1,0 +1,64 @@
+{
+  "Records": [
+    {
+      "eventSource": "aws:kinesis",
+      "eventID": "shardId-000000000000:201",
+      "kinesis": {
+        "partitionKey": "Red",
+        "sequenceNumber": "201",
+        "data": "eyJkYXRhc2V0IjoidmVoaWNsZSIsImNvbGxlY3RlZF9hdCI6IjIwMjYtMTEtMjlUMTQ6MDI6MDAuMDAwWiIsInNvdXJjZV91cGRhdGVkX2F0IjoiMjAyNi0xMS0yOVQwOTowMTo1NS0wNTowMCIsInBheWxvYWQiOnsiaWQiOiJkZW1vLXZlaGljbGUtMDAxIiwibGFiZWwiOiJERU1PIiwibGF0aXR1ZGUiOjQyLjM2LCJsb25naXR1ZGUiOi03MS4wNiwiYmVhcmluZyI6bnVsbCwic3BlZWQiOm51bGwsImRpcmVjdGlvbl9pZCI6bnVsbCwiY3VycmVudF9zdGF0dXMiOiJJTl9UUkFOU0lUX1RPIiwiY3VycmVudF9zdG9wX3NlcXVlbmNlIjpudWxsLCJvY2N1cGFuY3lfc3RhdHVzIjoiTUFOWV9TRUFUU19BVkFJTEFCTEUiLCJyZXZlbnVlX3N0YXR1cyI6IlJFVkVOVUUiLCJjYXJyaWFnZXMiOlt7ImxhYmVsIjoiREVNTy1BIiwib2NjdXBhbmN5X3N0YXR1cyI6bnVsbCwib2NjdXBhbmN5X3BlcmNlbnRhZ2UiOm51bGx9XSwicm91dGVfaWQiOiJSZWQiLCJ0cmlwX2lkIjoiZGVtby10cmlwIiwic3RvcF9pZCI6bnVsbCwicm91dGVfbmFtZSI6IlJlZCBMaW5lIiwidHJpcF9oZWFkc2lnbiI6IkRlbW8gZGVzdGluYXRpb24iLCJzdG9wX25hbWUiOm51bGx9fQ==",
+        "approximateArrivalTimestamp": 1795961100
+      }
+    },
+    {
+      "eventSource": "aws:kinesis",
+      "eventID": "shardId-000000000000:202",
+      "kinesis": {
+        "partitionKey": "Red",
+        "sequenceNumber": "202",
+        "data": "eyJkYXRhc2V0IjoidmVoaWNsZSIsImNvbGxlY3RlZF9hdCI6IjIwMjYtMTEtMjlUMTQ6MDI6MDAuMDAwWiIsInNvdXJjZV91cGRhdGVkX2F0IjoiMjAyNi0xMS0yOVQwOTowMTo1NS0wNTowMCIsInBheWxvYWQiOnsiaWQiOiJkZW1vLXZlaGljbGUtMDAxIiwibGFiZWwiOiJERU1PIiwibGF0aXR1ZGUiOjQyLjM2LCJsb25naXR1ZGUiOi03MS4wNiwiYmVhcmluZyI6bnVsbCwic3BlZWQiOm51bGwsImRpcmVjdGlvbl9pZCI6bnVsbCwiY3VycmVudF9zdGF0dXMiOiJJTl9UUkFOU0lUX1RPIiwiY3VycmVudF9zdG9wX3NlcXVlbmNlIjpudWxsLCJvY2N1cGFuY3lfc3RhdHVzIjoiTUFOWV9TRUFUU19BVkFJTEFCTEUiLCJyZXZlbnVlX3N0YXR1cyI6IlJFVkVOVUUiLCJjYXJyaWFnZXMiOlt7ImxhYmVsIjoiREVNTy1BIiwib2NjdXBhbmN5X3N0YXR1cyI6bnVsbCwib2NjdXBhbmN5X3BlcmNlbnRhZ2UiOm51bGx9XSwicm91dGVfaWQiOiJSZWQiLCJ0cmlwX2lkIjoiZGVtby10cmlwIiwic3RvcF9pZCI6bnVsbCwicm91dGVfbmFtZSI6IlJlZCBMaW5lIiwidHJpcF9oZWFkc2lnbiI6IkRlbW8gZGVzdGluYXRpb24iLCJzdG9wX25hbWUiOm51bGx9fQ==",
+        "approximateArrivalTimestamp": 1795961101
+      }
+    },
+    {
+      "eventSource": "aws:kinesis",
+      "eventID": "shardId-000000000000:203",
+      "kinesis": {
+        "partitionKey": "Red",
+        "sequenceNumber": "203",
+        "data": "eyJkYXRhc2V0IjoidmVoaWNsZSIsImNvbGxlY3RlZF9hdCI6IjIwMjYtMTEtMjlUMTQ6MDM6MDAuMDAwWiIsInNvdXJjZV91cGRhdGVkX2F0IjoiMjAyNi0xMS0yOVQxNDowMDowMFoiLCJwYXlsb2FkIjp7ImlkIjoiZGVtby12ZWhpY2xlLTAwMSIsImxhYmVsIjoiREVNTyIsImxhdGl0dWRlIjo0Mi4zNiwibG9uZ2l0dWRlIjotNzEuMDYsImJlYXJpbmciOm51bGwsInNwZWVkIjpudWxsLCJkaXJlY3Rpb25faWQiOm51bGwsImN1cnJlbnRfc3RhdHVzIjoiU1RPUFBFRF9BVCIsImN1cnJlbnRfc3RvcF9zZXF1ZW5jZSI6bnVsbCwib2NjdXBhbmN5X3N0YXR1cyI6bnVsbCwicmV2ZW51ZV9zdGF0dXMiOm51bGwsImNhcnJpYWdlcyI6bnVsbCwicm91dGVfaWQiOiJSZWQiLCJ0cmlwX2lkIjoiZGVtby10cmlwIiwic3RvcF9pZCI6bnVsbCwicm91dGVfbmFtZSI6IlJlZCBMaW5lIiwidHJpcF9oZWFkc2lnbiI6IkRlbW8gZGVzdGluYXRpb24iLCJzdG9wX25hbWUiOm51bGx9fQ==",
+        "approximateArrivalTimestamp": 1795961102
+      }
+    },
+    {
+      "eventSource": "aws:kinesis",
+      "eventID": "shardId-000000000000:204",
+      "kinesis": {
+        "partitionKey": "demo-vehicle-002",
+        "sequenceNumber": "204",
+        "data": "eyJkYXRhc2V0IjoidmVoaWNsZSIsImNvbGxlY3RlZF9hdCI6IjIwMjYtMTEtMjlUMTQ6MDM6MDAuMDAwWiIsInNvdXJjZV91cGRhdGVkX2F0IjpudWxsLCJwYXlsb2FkIjp7ImlkIjoiZGVtby12ZWhpY2xlLTAwMiIsImxhYmVsIjpudWxsLCJsYXRpdHVkZSI6bnVsbCwibG9uZ2l0dWRlIjpudWxsLCJiZWFyaW5nIjpudWxsLCJzcGVlZCI6bnVsbCwiZGlyZWN0aW9uX2lkIjpudWxsLCJjdXJyZW50X3N0YXR1cyI6bnVsbCwiY3VycmVudF9zdG9wX3NlcXVlbmNlIjpudWxsLCJvY2N1cGFuY3lfc3RhdHVzIjpudWxsLCJyZXZlbnVlX3N0YXR1cyI6bnVsbCwiY2FycmlhZ2VzIjpbXSwicm91dGVfaWQiOm51bGwsInRyaXBfaWQiOm51bGwsInN0b3BfaWQiOm51bGwsInJvdXRlX25hbWUiOm51bGwsInRyaXBfaGVhZHNpZ24iOm51bGwsInN0b3BfbmFtZSI6bnVsbH19",
+        "approximateArrivalTimestamp": 1795961103
+      }
+    },
+    {
+      "eventSource": "aws:kinesis",
+      "eventID": "shardId-000000000000:205",
+      "kinesis": {
+        "partitionKey": "Red",
+        "sequenceNumber": "205",
+        "data": "bm90IEpTT04=",
+        "approximateArrivalTimestamp": 1795961104
+      }
+    },
+    {
+      "eventSource": "aws:kinesis",
+      "eventID": "shardId-000000000000:206",
+      "kinesis": {
+        "partitionKey": "Red",
+        "sequenceNumber": "206",
+        "data": "eyJkYXRhc2V0IjoidmVoaWNsZSIsImNvbGxlY3RlZF9hdCI6IjIwMjYtMTEtMjlUMTQ6MDQ6MDAuMDAwWiIsInNvdXJjZV91cGRhdGVkX2F0IjoiMjAyNi0xMS0yOVQwOTowMTo1NS0wNTowMCIsInBheWxvYWQiOnsiaWQiOiJkZW1vLXZlaGljbGUtMDAxIiwibGFiZWwiOiJERU1PIiwibGF0aXR1ZGUiOjQyLjM2LCJsb25naXR1ZGUiOi03MS4wNiwiYmVhcmluZyI6bnVsbCwic3BlZWQiOm51bGwsImRpcmVjdGlvbl9pZCI6bnVsbCwiY3VycmVudF9zdGF0dXMiOiJJTl9UUkFOU0lUX1RPIiwiY3VycmVudF9zdG9wX3NlcXVlbmNlIjpudWxsLCJvY2N1cGFuY3lfc3RhdHVzIjoiTUFOWV9TRUFUU19BVkFJTEFCTEUiLCJyZXZlbnVlX3N0YXR1cyI6IlJFVkVOVUUiLCJjYXJyaWFnZXMiOlt7ImxhYmVsIjoiREVNTy1BIiwib2NjdXBhbmN5X3N0YXR1cyI6bnVsbCwib2NjdXBhbmN5X3BlcmNlbnRhZ2UiOm51bGx9XSwicm91dGVfaWQiOiJSZWQiLCJ0cmlwX2lkIjoiZGVtby10cmlwIiwic3RvcF9pZCI6bnVsbCwicm91dGVfbmFtZSI6IlJlZCBMaW5lIiwidHJpcF9oZWFkc2lnbiI6IkRlbW8gZGVzdGluYXRpb24iLCJzdG9wX25hbWUiOm51bGx9fQ==",
+        "approximateArrivalTimestamp": 1795961105
+      }
+    }
+  ]
+}

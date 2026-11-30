@@ -1,0 +1,49 @@
+{
+  "data": [
+    {
+      "type": "vehicle",
+      "id": "demo-vehicle-001",
+      "attributes": {
+        "label": "DEMO",
+        "latitude": 42.36,
+        "longitude": -71.06,
+        "speed": null,
+        "updated_at": "2026-11-29T09:00:00-05:00",
+        "current_status": "IN_TRANSIT_TO"
+      },
+      "relationships": {
+        "route": {
+          "data": {
+            "type": "route",
+            "id": "Red"
+          }
+        },
+        "trip": {
+          "data": {
+            "type": "trip",
+            "id": "demo-trip"
+          }
+        },
+        "stop": {
+          "data": null
+        }
+      }
+    }
+  ],
+  "included": [
+    {
+      "type": "route",
+      "id": "Red",
+      "attributes": {
+        "long_name": "Red Line"
+      }
+    },
+    {
+      "type": "trip",
+      "id": "demo-trip",
+      "attributes": {
+        "headsign": "Demo destination"
+      }
+    }
+  ]
+}
