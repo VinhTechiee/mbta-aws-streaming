@@ -1,0 +1,230 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  TheClouders Member 2 consumer stack (theclouders-mbta-m2-dev) in Sydney:
+  Kinesis consumer Lambda, DynamoDB history and latest-state tables,
+  and SQS dead-letter queue for failed stream records.
+
+Parameters:
+  StreamArn:
+    Type: String
+    Description: Kinesis StreamArn output from the Member 1 collector stack.
+    AllowedPattern: 'arn:aws[a-z-]*:kinesis:[a-z0-9-]+:[0-9]{12}:stream/.+'
+  ProcessorCodeBucket:
+    Type: String
+    Description: S3 bucket containing the zipped processor deployment package.
+  ProcessorCodeKey:
+    Type: String
+    Default: mbta/processor/dev/processor.zip
+    Description: S3 key for the zipped processor deployment package.
+  KinesisStartingPosition:
+    Type: String
+    Default: LATEST
+    AllowedValues: [LATEST, TRIM_HORIZON]
+  BatchSize:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    MaxValue: 10000
+
+Resources:
+  HistoryTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${AWS::StackName}-history'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: vehicle_id
+          AttributeType: S
+        - AttributeName: collected_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: vehicle_id
+          KeyType: HASH
+        - AttributeName: collected_at
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
+
+  LatestTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${AWS::StackName}-latest'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: vehicle_id
+          AttributeType: S
+        - AttributeName: route_id
+          AttributeType: S
+        - AttributeName: effective_updated_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: vehicle_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: RouteIndex
+          KeySchema:
+            - AttributeName: route_id
+              KeyType: HASH
+            - AttributeName: effective_updated_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
+
+  ProcessorDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
+
+  ProcessorLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-consumer'
+      RetentionInDays: 7
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
+
+  ConsumerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /theclouders/mbta/
+      RoleName: !Sub '${AWS::StackName}-consumer-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ConsumerOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:DescribeStreamSummary
+                  - kinesis:GetRecords
+                  - kinesis:GetShardIterator
+                  - kinesis:ListShards
+                Resource: !Ref StreamArn
+              - Effect: Allow
+                Action:
+                  - kinesis:ListStreams
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'kinesis.${AWS::Region}.amazonaws.com'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:GetItem
+                Resource:
+                  - !GetAtt HistoryTable.Arn
+                  - !GetAtt LatestTable.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt ProcessorDlq.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ProcessorLogs}:log-stream:*'
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
+
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ProcessorLogs
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-consumer'
+      Description: Consumes MBTA vehicle observations from Kinesis and writes idempotently to DynamoDB.
+      Runtime: python3.12
+      Handler: processor.handler.lambda_handler
+      Role: !GetAtt ConsumerRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Code:
+        S3Bucket: !Ref ProcessorCodeBucket
+        S3Key: !Ref ProcessorCodeKey
+      Environment:
+        Variables:
+          HISTORY_TABLE_NAME: !Ref HistoryTable
+          LATEST_TABLE_NAME: !Ref LatestTable
+      Tags:
+        - Key: Project
+          Value: TheClouders
+        - Key: Workload
+          Value: MBTA
+
+  KinesisEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !Ref StreamArn
+      FunctionName: !GetAtt ProcessorFunction.Arn
+      Enabled: true
+      BatchSize: !Ref BatchSize
+      MaximumBatchingWindowInSeconds: 5
+      StartingPosition: !Ref KinesisStartingPosition
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 2
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt ProcessorDlq.Arn
+
+Outputs:
+  HistoryTableName:
+    Value: !Ref HistoryTable
+  HistoryTableArn:
+    Value: !GetAtt HistoryTable.Arn
+  LatestTableName:
+    Value: !Ref LatestTable
+  LatestTableArn:
+    Value: !GetAtt LatestTable.Arn
+  ProcessorFunctionName:
+    Value: !Ref ProcessorFunction
+  ProcessorFunctionArn:
+    Value: !GetAtt ProcessorFunction.Arn
+  ConsumerRoleArn:
+    Value: !GetAtt ConsumerRole.Arn
+  ProcessorDlqUrl:
+    Value: !Ref ProcessorDlq
+  ProcessorDlqArn:
+    Value: !GetAtt ProcessorDlq.Arn
