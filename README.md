@@ -9,6 +9,8 @@ Member 1 polls MBTA V3 vehicle data every minute when the schedule is enabled. T
 - [Live MBTA measurements and local keyed capture](docs/mbta_live_capture.md)
 - [Collector configuration, failure handling, and replay runbook](docs/runbook.md)
 - [Sydney deployment readiness, SAM procedure, and cost estimate](docs/deployment.md)
+- [Member 3 dashboard and monitoring: what was built and how to run it](docs/member3_dashboard.md)
+- [Member 3 handover to the team: deploying the whole pipeline to AWS, step by step](docs/member3_to_all_handover.md)
 
 ## Local verification
 
