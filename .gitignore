@@ -14,3 +14,6 @@ sample_data/*.live.json
 
 # Local AI tools
 .codex/
+
+# Dashboard secrets
+.streamlit/secrets.toml

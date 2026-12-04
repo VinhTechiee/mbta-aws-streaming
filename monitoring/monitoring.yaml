@@ -1,0 +1,121 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: MBTA AWS Streaming - simple CloudWatch monitoring (dashboard + 3 email alarms).
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email that receives alarm notifications.
+  KinesisStreamName:
+    Type: String
+    Default: theclouders-mbta-dev-vehicles
+  CollectorFunctionName:
+    Type: String
+    Default: theclouders-mbta-dev-collector
+  ProcessorFunctionName:
+    Type: String
+    Default: theclouders-mbta-m2-dev-consumer
+  VehiclesTableName:
+    Type: String
+    Default: theclouders-mbta-m2-dev-latest
+
+Resources:
+  # Email alerts
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: mbta-alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # Alarm 1: no data reaching Kinesis for 5 minutes -> collector is down
+  CollectorStoppedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: mbta-collector-stopped
+      AlarmDescription: No records reached Kinesis for 5 minutes.
+      Namespace: AWS/Kinesis
+      MetricName: IncomingRecords
+      Dimensions:
+        - Name: StreamName
+          Value: !Ref KinesisStreamName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # Alarm 2: collector Lambda errors
+  CollectorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: mbta-collector-errors
+      AlarmDescription: Collector Lambda had errors in the last 5 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CollectorFunctionName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # Alarm 3: processor Lambda errors
+  ProcessorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: mbta-processor-errors
+      AlarmDescription: Processor Lambda had errors in the last 5 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessorFunctionName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # One CloudWatch dashboard with 4 charts
+  PipelineDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: mbta-pipeline
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            { "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": { "title": "Kinesis incoming records", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+                "metrics": [[ "AWS/Kinesis", "IncomingRecords", "StreamName", "${KinesisStreamName}" ]] } },
+            { "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": { "title": "Lambda invocations", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "${CollectorFunctionName}" ],
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "${ProcessorFunctionName}" ] ] } },
+            { "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": { "title": "Lambda errors", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+                "metrics": [
+                  [ "AWS/Lambda", "Errors", "FunctionName", "${CollectorFunctionName}" ],
+                  [ "AWS/Lambda", "Errors", "FunctionName", "${ProcessorFunctionName}" ] ] } },
+            { "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": { "title": "DynamoDB writes", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+                "metrics": [[ "AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${VehiclesTableName}" ]] } }
+          ]
+        }
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/mbta-pipeline
