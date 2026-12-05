@@ -1,35 +1,58 @@
 # Demo runbook: deploy, verify, present, and stop
 
-This runbook deploys the whole MBTA pipeline to AWS, proves each stage works with real data, and stops it after the demo. Run it in PowerShell from the repository root. It uses only the `mbta-aws` profile in Sydney (`ap-southeast-2`).
+This runbook covers the MBTA pipeline as it is deployed in AWS: how to check it, present it, start and stop it, add email alerts, and remove it. It also records what was observed during the first deployment. Run every command in PowerShell from the repository root. Use only the `mbta-aws` profile, in Sydney (`ap-southeast-2`).
+
+## Architecture
 
 ```text
-EventBridge Scheduler (1 min) → Collector Lambda → S3 raw archive
-                                       └→ Kinesis (1 shard) → Processor Lambda → DynamoDB history + latest → Streamlit dashboard
-                                                                     └→ SQS DLQ (failed records)
-CloudWatch metrics → 6 alarms → SNS topic (optional email)
+EventBridge Scheduler (every minute)
+  └→ Collector Lambda ──→ S3 raw archive (each MBTA page, before streaming)
+        └→ Kinesis stream (1 shard) ──→ Processor Lambda ──→ DynamoDB history (7-day TTL) + latest
+                                              └→ SQS DLQ (records that failed 3 times)
+                                                                  └→ Streamlit dashboard (SOURCE=dynamodb)
+CloudWatch: collector and processor metrics + Lambda, Kinesis, SQS, DynamoDB metrics
+  └→ 6 alarms ──→ SNS topic (email only after an owner subscribes and confirms)
 ```
 
-| Stack | Template | Owner |
-| --- | --- | --- |
-| `theclouders-mbta-artifacts` | [infra/bootstrap.yaml](../infra/bootstrap.yaml) | Member 1 |
-| `theclouders-mbta-dev` | [template.yaml](../template.yaml) (SAM) | Member 1 |
-| `theclouders-mbta-m2-dev` | [infra/m2_processor.yaml](../infra/m2_processor.yaml) | Member 2 |
-| `theclouders-mbta-m3-monitoring` | [monitoring/monitoring.yaml](../monitoring/monitoring.yaml) | Member 3 |
+## Deployed stacks
+
+| Stack | Template | Owner | Status on 5 December 2026 |
+| --- | --- | --- | --- |
+| `theclouders-mbta-artifacts` | [infra/bootstrap.yaml](../infra/bootstrap.yaml) | Member 1 | `CREATE_COMPLETE` |
+| `theclouders-mbta-dev` | [template.yaml](../template.yaml) (SAM) | Member 1 | `UPDATE_COMPLETE` (schedule enabled) |
+| `theclouders-mbta-m2-dev` | [infra/m2_processor.yaml](../infra/m2_processor.yaml) | Member 2 | `CREATE_COMPLETE` |
+| `theclouders-mbta-m3-monitoring` | [monitoring/monitoring.yaml](../monitoring/monitoring.yaml) | Member 3 | `CREATE_COMPLETE` |
+
+All four stacks and their resources carry the tags `Project=TheCloudersMBTA` and `Environment=dev`.
 
 > **Shared account.** The AWS account is shared with ThinkAlpha. Create, change, or delete only `theclouders-mbta-*` resources. Never touch other resources, even to fix a name conflict. If a command reports that a name already exists, stop and ask the account owner.
 
-## 0. Before you start
+## Demo day quick reference
 
-You need AWS CLI v2, SAM CLI, and Python 3.12 with `requirements-dev.txt` installed. The local checks must pass:
+**Start** (the schedule is already enabled; section 0 defines the variables and functions):
 
 ```powershell
-python -m unittest discover -s tests
-python -m ruff check --select E4,E7,E9,F,I --target-version py312 producer processor tests scripts capture_vehicle.py
-python scripts/render_console_template.py template.console.json
-cfn-lint --template template.yaml template.console.json infra/m2_processor.yaml infra/bootstrap.yaml monitoring/monitoring.yaml
+'theclouders-mbta-artifacts', 'theclouders-mbta-dev', 'theclouders-mbta-m2-dev', 'theclouders-mbta-m3-monitoring' |
+  ForEach-Object { aws cloudformation describe-stacks --stack-name $_ @MbtaAws --query 'Stacks[0].[StackName,StackStatus]' --output text }
+aws scheduler get-schedule --name theclouders-mbta-dev-vehicles --group-name theclouders-mbta-dev-vehicles @MbtaAws --query State --output text
+aws cloudwatch describe-alarms --alarm-name-prefix theclouders-mbta-m3-monitoring @MbtaAws --query 'MetricAlarms[].[AlarmName,StateValue]' --output table
+$env:SOURCE = 'dynamodb'; $env:AWS_PROFILE = 'mbta-aws'
+streamlit run dashboard/app.py
 ```
 
-Sign in and set the shared variables. The account ID is read from STS and never written to a file in the repository, because the repository is public.
+If the schedule shows `DISABLED`, run `Set-MbtaSchedule ENABLED` and wait two minutes before presenting.
+
+**Stop, right after the demo:** press Ctrl+C in the Streamlit window, then:
+
+```powershell
+Set-MbtaSchedule DISABLED
+```
+
+Type `yes` when the change set shows one `Modify` row for `Schedule`. The command prints `DISABLED` when done. The Kinesis shard still costs about US$0.44 a day until the stacks are deleted ([section 9](#9-cost-and-cleanup)).
+
+## 0. Session, variables, and account check
+
+You need AWS CLI v2, SAM CLI, and Python 3.12 with `requirements-dev.txt` installed. Before deploying any change, run the [local checks](../README.md#local-verification). The collector build in `.aws-sam/build/` must exist; on a fresh clone, run `sam build --template-file template.yaml --no-cached` first.
 
 ```powershell
 aws login --profile mbta-aws                       # only if the session has expired
@@ -38,16 +61,18 @@ $MbtaTags    = @('Project=TheCloudersMBTA', 'Environment=dev')
 $MbtaAccount = aws sts get-caller-identity @MbtaAws --query Account --output text
 $Artifacts   = "theclouders-mbta-artifacts-$MbtaAccount-ap-southeast-2"
 $RawBucket   = "theclouders-mbta-dev-$MbtaAccount-ap-southeast-2-raw"
+$ApiKey      = 'ApiKeyParameter=/theclouders/mbta/api-key'
 
 function Confirm-MbtaAccount {
     python scripts/verify_deployment_account.py --expected-account $MbtaAccount --check-build
     if ($LASTEXITCODE -ne 0) { throw 'Deployment guard failed. Stop.' }
 }
 
-# Show the change set CloudFormation prepared for a stack, then run it only after you type yes.
+# Show the newest change set CloudFormation prepared for a stack, then run it only after you type yes.
 function Invoke-ReviewedChangeSet([string]$Stack, [string]$Wait) {
     $ChangeSet = aws cloudformation list-change-sets --stack-name $Stack @MbtaAws `
-        --query "Summaries[?ExecutionStatus=='AVAILABLE'] | [-1].ChangeSetId" --output text
+        --query "sort_by(Summaries[?ExecutionStatus=='AVAILABLE'], &CreationTime)[-1].ChangeSetId" --output text
+    if (-not $ChangeSet -or $ChangeSet -eq 'None') { Write-Host "No change set to execute on $Stack."; return }
     aws cloudformation describe-change-set --change-set-name $ChangeSet @MbtaAws `
         --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output table
     if ((Read-Host "Execute this change set on $Stack? Type yes") -ne 'yes') { throw 'Not executed.' }
@@ -55,9 +80,31 @@ function Invoke-ReviewedChangeSet([string]$Stack, [string]$Wait) {
     aws cloudformation wait $Wait --stack-name $Stack @MbtaAws
     if ($LASTEXITCODE -ne 0) { throw "$Stack did not reach the expected state." }
 }
+
+# Enable or disable the one-minute collector schedule through a reviewed change set.
+function Set-MbtaSchedule([ValidateSet('ENABLED', 'DISABLED')][string]$State) {
+    Confirm-MbtaAccount
+    sam deploy --template-file .aws-sam/build/template.yaml @MbtaAws `
+      --stack-name theclouders-mbta-dev --s3-bucket $Artifacts --s3-prefix mbta/collector/dev `
+      --capabilities CAPABILITY_NAMED_IAM --tags @MbtaTags `
+      --parameter-overrides "TheCloudersAccountId=$MbtaAccount" "ScheduleState=$State" $ApiKey `
+      --no-execute-changeset --no-fail-on-empty-changeset
+    Invoke-ReviewedChangeSet theclouders-mbta-dev stack-update-complete
+    aws scheduler get-schedule --name theclouders-mbta-dev-vehicles --group-name theclouders-mbta-dev-vehicles @MbtaAws --query State --output text
+}
 ```
 
-`Confirm-MbtaAccount` must print *Verified the approved MBTA account*. If it prints *Deployment blocked*, stop.
+### Account and Region verification
+
+Run these before any change. All three must pass; if one fails, stop.
+
+| Check | Command | Pass |
+| --- | --- | --- |
+| Identity | `aws sts get-caller-identity @MbtaAws --query '[Account,Arn]' --output text` | The approved MBTA account (the owner knows the ID; it is never committed) and an `AccountFullAccessRole` session |
+| Region | `aws configure get region --profile mbta-aws` | `ap-southeast-2` |
+| Guard | `Confirm-MbtaAccount` | *Verified the approved MBTA account for mbta-aws in ap-southeast-2. Stack theclouders-mbta-dev: owned by MBTA.* |
+
+The guard compares the account ID's SHA-256 fingerprint with the one pinned in [scripts/verify_deployment_account.py](../scripts/verify_deployment_account.py), checks STS through the Sydney endpoint, checks the template's account, Region, and naming rules, and refuses a `theclouders-mbta-dev` stack without the MBTA tags.
 
 ## 1. Artifact bucket
 
@@ -78,14 +125,14 @@ Confirm-MbtaAccount
 sam deploy --template-file .aws-sam/build/template.yaml @MbtaAws `
   --stack-name theclouders-mbta-dev --s3-bucket $Artifacts --s3-prefix mbta/collector/dev `
   --capabilities CAPABILITY_NAMED_IAM --tags @MbtaTags `
-  --parameter-overrides "TheCloudersAccountId=$MbtaAccount" ScheduleState=DISABLED `
+  --parameter-overrides "TheCloudersAccountId=$MbtaAccount" ScheduleState=DISABLED $ApiKey `
   --no-execute-changeset
 Invoke-ReviewedChangeSet theclouders-mbta-dev stack-create-complete
 $StreamArn = aws cloudformation describe-stacks --stack-name theclouders-mbta-dev @MbtaAws `
   --query "Stacks[0].Outputs[?OutputKey=='StreamArn'].OutputValue" --output text
 ```
 
-Expect only `Add` rows, all named `theclouders-mbta-dev-*`. `ApiKeyParameter` is left empty, so the collector uses MBTA's anonymous quota (20 requests per minute) and its role gets no Parameter Store access. To use a key later, see [deployment rule 4](deployment.md#rules-for-every-deployment).
+Expect ten `Add` rows, all named `theclouders-mbta-dev-*`. The collector reads the MBTA key from the existing SecureString `/theclouders/mbta/api-key` (1,000 requests per minute). Without a key, replace `$ApiKey` with `ApiKeyParameter=''`: the collector then uses MBTA's anonymous quota (20 requests per minute, enough for one poll a minute) and its role gets no Parameter Store access.
 
 ## 3. Processor
 
@@ -101,6 +148,8 @@ Invoke-ReviewedChangeSet theclouders-mbta-m2-dev stack-create-complete
 Remove-Item processor.zip
 ```
 
+Expect seven `Add` rows.
+
 ## 4. Monitoring
 
 ```powershell
@@ -110,9 +159,43 @@ aws cloudformation deploy @MbtaAws --stack-name theclouders-mbta-m3-monitoring `
 Invoke-ReviewedChangeSet theclouders-mbta-m3-monitoring stack-create-complete
 ```
 
-For email alerts, add `--parameter-overrides AlertEmail=<address>` with the owner's consent. AWS sends a confirmation email; alerts arrive only after the owner clicks **Confirm subscription**.
+Expect eight `Add` rows: the SNS topic, six alarms, and the dashboard. The `…-collector-not-collecting` alarm goes to ALARM within 5 minutes while the schedule is off. That is expected.
 
-The `…-collector-not-collecting` alarm goes to ALARM within 5 minutes, because the schedule is still off. That is expected.
+| Alarm (`theclouders-mbta-m3-monitoring-…`) | Fires when |
+| --- | --- |
+| `collector-not-collecting` | No successful collection in 5 minutes (an empty overnight page still counts as success) |
+| `collector-errors` | The collector Lambda failed |
+| `processor-errors` | The processor Lambda failed a whole batch |
+| `processor-record-failures` | The processor reported a failed record |
+| `consumer-lag` | The processor is more than 5 minutes behind the stream |
+| `dlq-not-empty` | A record used up its retries and its details are in the DLQ |
+
+The CloudWatch dashboard `theclouders-mbta-m3-monitoring-pipeline` shows the alarm states and the record counts at every stage. Its link is the stack's `DashboardUrl` output.
+
+### Email alerts (SNS)
+
+The alarms publish to the SNS topic `theclouders-mbta-m3-monitoring-alerts`. On 5 December 2026 the topic had **no subscriptions**, so alarms are visible only in the console and no email is sent. To receive email, the owner of the address subscribes it:
+
+```powershell
+$TopicArn = aws cloudformation describe-stacks --stack-name theclouders-mbta-m3-monitoring @MbtaAws `
+  --query "Stacks[0].Outputs[?OutputKey=='AlertTopicArn'].OutputValue" --output text
+aws sns subscribe --topic-arn $TopicArn --protocol email --notification-endpoint '<owner email address>' @MbtaAws
+```
+
+The command returns `"SubscriptionArn": "pending confirmation"`. AWS then sends an email from *AWS Notifications* with the subject *AWS Notification - Subscription Confirmation*. The owner must click **Confirm subscription** in that email; the link expires after three days, and no alarm email is delivered before it is clicked. Check the result:
+
+```powershell
+aws sns list-subscriptions-by-topic --topic-arn $TopicArn @MbtaAws --query 'Subscriptions[].[Protocol,Endpoint,SubscriptionArn]' --output table
+```
+
+A full ARN in the last column means confirmed; `PendingConfirmation` means not yet. To test delivery, force one alarm into ALARM for a moment; CloudWatch sets it back to its real state at the next evaluation, about a minute later:
+
+```powershell
+aws cloudwatch set-alarm-state --alarm-name theclouders-mbta-m3-monitoring-collector-errors `
+  --state-value ALARM --state-reason 'Email delivery test' @MbtaAws
+```
+
+A subscription made this way is not part of the stack, so no redeployment is needed; it is removed together with the topic when the monitoring stack is deleted. To stop the emails, run `aws sns unsubscribe --subscription-arn <full ARN from the table> @MbtaAws`.
 
 ## 5. End-to-end check with one manual run
 
@@ -120,36 +203,31 @@ Run the collector once and follow the data through each stage:
 
 ```powershell
 aws lambda invoke --function-name theclouders-mbta-dev-collector @MbtaAws --cli-read-timeout 70 collector-out.json
-Get-Content collector-out.json        # {"published": <records>, "pages": 1}
+Get-Content collector-out.json        # {"pages": 1, "published": <records>}
 ```
 
 | Stage | Command | Expect |
 | --- | --- | --- |
-| A. Collector log | `aws logs filter-log-events --log-group-name /aws/lambda/theclouders-mbta-dev-collector --filter-pattern collection_complete --max-items 1 @MbtaAws --query 'events[0].message'` | `collection_complete` with the same record count |
-| B. S3 archive | `aws s3api list-objects-v2 --bucket $RawBucket --prefix raw/vehicle/ @MbtaAws --query 'reverse(sort_by(Contents,&LastModified))[0].[Key,Size]'` | A new `raw/vehicle/YYYY/MM/DD/HH/…json` object |
+| A. Collector log | `aws logs tail /aws/lambda/theclouders-mbta-dev-collector --since 5m @MbtaAws` | `api_success`, `raw_saved`, `collection_complete` with the same record count |
+| B. S3 archive | `aws s3api list-objects-v2 --bucket $RawBucket --prefix raw/vehicle/ @MbtaAws --query 'sort_by(Contents,&LastModified)[-1].[Key,Size]'` | A new `raw/vehicle/YYYY/MM/DD/HH/…json` object |
 | C. Kinesis | CloudWatch `AWS/Kinesis` `IncomingRecords` for `theclouders-mbta-dev-vehicles`, or the dashboard's *Records* chart | Equals `published` |
-| D. Processor log | `aws logs filter-log-events --log-group-name /aws/lambda/theclouders-mbta-m2-dev-consumer --filter-pattern batch_complete @MbtaAws --query 'events[].message'` | `history_inserted` adds up to `published`, `failed` is 0 |
+| D. Processor log | `aws logs tail /aws/lambda/theclouders-mbta-m2-dev-consumer --since 5m @MbtaAws` | `batch_complete` with `history_inserted` adding up to `published` and `failed` 0 |
 | E. DynamoDB | `aws dynamodb scan --table-name theclouders-mbta-m2-dev-latest --select COUNT @MbtaAws` (and `-history`) | Counts above 0 |
-| F. Dashboard | See [section 7](#7-present-the-dashboard) | Caption names the DynamoDB table; vehicles on the map |
-| G. Monitoring | `aws cloudwatch describe-alarms --alarm-name-prefix theclouders-mbta-m3-monitoring @MbtaAws --query 'MetricAlarms[].[AlarmName,StateValue]' --output table` | All OK except `collector-not-collecting` until the schedule runs |
+| F. Dashboard | [Section 7](#7-present-the-dashboard) | Caption names the DynamoDB table; vehicles on the map |
+| G. Monitoring | `aws cloudwatch describe-alarms --alarm-name-prefix theclouders-mbta-m3-monitoring @MbtaAws --query 'MetricAlarms[].[AlarmName,StateValue]' --output table` | All OK except `collector-not-collecting` while the schedule is off |
 
-Between about 01:00 and 05:00 Boston time (13:00 to 17:00 in Vietnam), MBTA runs no trains, so `published` can be 0. The run still counts as a success (`EmptyCollection=1`).
+Between about 01:00 and 05:00 Boston time (13:00 to 17:00 in Vietnam), MBTA runs almost no service, so `published` can be 0. The run still counts as a success (`EmptyCollection=1`).
 
-## 6. Turn the schedule on
+## 6. Start and stop the schedule
 
-Only after stages A to E pass:
+The schedule runs the collector every minute. Change it only through the stack, so CloudFormation keeps the real state:
 
 ```powershell
-Confirm-MbtaAccount
-sam deploy --template-file .aws-sam/build/template.yaml @MbtaAws `
-  --stack-name theclouders-mbta-dev --s3-bucket $Artifacts --s3-prefix mbta/collector/dev `
-  --capabilities CAPABILITY_NAMED_IAM --tags @MbtaTags `
-  --parameter-overrides "TheCloudersAccountId=$MbtaAccount" ScheduleState=ENABLED `
-  --no-execute-changeset
-Invoke-ReviewedChangeSet theclouders-mbta-dev stack-update-complete
+Set-MbtaSchedule ENABLED     # start: only after stages A to E pass
+Set-MbtaSchedule DISABLED    # stop: right after the demo
 ```
 
-The change set must show one `Modify` row, for `Schedule`, with no replacement. Within 5 minutes, `…-collector-not-collecting` returns to OK.
+Each call shows a change set with one `Modify` row for `Schedule` and no replacement; type `yes` to apply it. The function prints the schedule state at the end. After enabling, `…-collector-not-collecting` returns to OK within 5 minutes; after disabling, it goes to ALARM, which is expected.
 
 ## 7. Present the dashboard
 
@@ -160,21 +238,21 @@ $env:AWS_PROFILE = 'mbta-aws'
 streamlit run dashboard/app.py
 ```
 
-Open http://localhost:8501. The caption must say *Source: DynamoDB `theclouders-mbta-m2-dev-latest` (ap-southeast-2)*. Only this mode proves the AWS pipeline; direct MBTA mode shows a warning banner and is for comparison only (`$env:ROUTE_IDS = 'Red,Orange,1'`, `Remove-Item Env:SOURCE`).
+Open http://localhost:8501. The caption must say *Source: DynamoDB `theclouders-mbta-m2-dev-latest` (ap-southeast-2)*. Only this mode proves the AWS pipeline; direct MBTA mode shows a warning banner and is for comparison only (`$env:ROUTE_IDS = 'Red,Orange,1'`, `Remove-Item Env:SOURCE`). The `latest` table changes once a minute, when the collector runs.
 
 Suggested demo order:
 
-1. Architecture diagram above, and the four stacks in the CloudFormation console.
-2. The CloudWatch dashboard `theclouders-mbta-m3-monitoring-pipeline`: collector runs every minute, and the same record counts at each stage.
+1. The architecture diagram above, and the four stacks in the CloudFormation console.
+2. The CloudWatch dashboard `theclouders-mbta-m3-monitoring-pipeline`: a collector run every minute, and the same record counts at each stage.
 3. An S3 raw object, and a `latest` item in the DynamoDB console.
 4. The Streamlit dashboard in DynamoDB mode.
-5. The failure path: a bad record goes to the DLQ and raises alarms (next section, or the recorded result below).
+5. The failure path: a bad record is retried, sent to the DLQ, and raises alarms ([section 8](#8-controlled-failure-test-optional), or the recorded result below).
 
-### What each member explains
+### Team member responsibilities
 
-| Member | Part | Key points |
+| Member | Part | What they explain |
 | --- | --- | --- |
-| Member 1 | Collector (`producer/`, `template.yaml`) | Scheduler calls the Lambda once a minute. Each MBTA page is saved to S3 *before* its records go to Kinesis, so any page can be replayed. Records are partitioned by route. Retries are bounded so one bad minute cannot pile up. An empty overnight page is a success, not an error. |
+| Member 1 | Collector (`producer/`, `template.yaml`), artifact bucket, deployment guard | Scheduler calls the Lambda once a minute. Each MBTA page is saved to S3 *before* its records go to Kinesis, so any page can be replayed. Records are partitioned by route. Retries are bounded so one bad minute cannot pile up. An empty overnight page is a success, not an error. |
 | Member 2 | Processor (`processor/`, `infra/m2_processor.yaml`) | Kinesis triggers the Lambda in batches. Writes are idempotent: `history` accepts each `(vehicle_id, collected_at)` once, and `latest` only moves forward in time, so duplicates and replays are harmless. A bad record is retried twice, then recorded in the DLQ and skipped, so it never blocks the stream. History expires after 7 days. |
 | Member 3 | Monitoring and dashboard (`monitoring/`, `dashboard/`) | Custom metrics count records at every stage, so the CloudWatch dashboard shows the same numbers flowing through. Six alarms cover "stopped collecting", errors, failed records, lag, and the DLQ. The Streamlit app reads the `latest` table, so what it shows went through the whole pipeline. |
 | Everyone | Isolation and safety | The AWS account is shared, so every name starts with the stack name, roles sit under `/theclouders/mbta/`, and a guard script checks the account before every deployment. Every deployment was a reviewed change set. |
@@ -191,7 +269,7 @@ aws kinesis put-record --stream-name theclouders-mbta-dev-vehicles --partition-k
 Note the returned `SequenceNumber`. Within a few minutes:
 
 - the processor log shows `record_validation_failed` for that sequence three times (first try and two retries);
-- `theclouders-mbta-m2-dev-dlq` holds one message whose `KinesisBatchInfo` covers that sequence;
+- `theclouders-mbta-m2-dev-dlq` holds one message whose `KinesisBatchInfo` start and end sequence equal that number;
 - `…-processor-record-failures` and, after SQS reports its metric, `…-dlq-not-empty` go to ALARM.
 
 Afterwards, remove only that test message:
@@ -199,19 +277,28 @@ Afterwards, remove only that test message:
 ```powershell
 $Dlq = aws sqs get-queue-url --queue-name theclouders-mbta-m2-dev-dlq @MbtaAws --query QueueUrl --output text
 aws sqs receive-message --queue-url $Dlq --max-number-of-messages 1 --visibility-timeout 60 @MbtaAws
-# Check the body names the test sequence number, then:
+# Check that the body's KinesisBatchInfo names the test sequence number, then:
 aws sqs delete-message --queue-url $Dlq --receipt-handle '<ReceiptHandle from the message above>' @MbtaAws
 ```
 
 The alarms return to OK on their own after 5 to 10 minutes.
 
-## 9. Stop after the demo
+## 9. Cost and cleanup
 
-**Pause (keeps data, about US$0.44 a day for the Kinesis shard):** run section 6 with `ScheduleState=DISABLED`.
+Estimates at Sydney list prices for the observed load (37 to 39 vehicles a minute in Boston's evening). Cost Explorer shows real spend about a day later; filter by the tag `Project=TheCloudersMBTA`.
 
-**Remove the running cost:** delete the stacks in reverse order. Run each line only after the previous one finished.
+| State | What costs money | About |
+| --- | --- | --- |
+| Running (schedule enabled) | Kinesis shard US$0.44 a day, DynamoDB writes about US$0.16 a day, plus small Lambda, S3, CloudWatch, and Scheduler charges | US$0.65 to US$0.80 a day (US$20 to US$24 a month) |
+| Paused (`Set-MbtaSchedule DISABLED`) | The Kinesis shard, alarms, and stored data | About US$0.45 to US$0.50 a day |
+| Stacks deleted | Retained tables and buckets (storage only) | Cents a month |
+
+The AWS account's budget is shared with ThinkAlpha; running the pipeline continuously costs more than a US$10 monthly budget.
+
+**Remove the running cost** after the project is graded: stop the schedule, then delete the stacks in reverse order. Run each pair only after the previous one finished. Deleting a stack is destructive; get the owner's approval first.
 
 ```powershell
+Set-MbtaSchedule DISABLED
 aws cloudformation delete-stack --stack-name theclouders-mbta-m3-monitoring @MbtaAws
 aws cloudformation wait stack-delete-complete --stack-name theclouders-mbta-m3-monitoring @MbtaAws
 aws cloudformation delete-stack --stack-name theclouders-mbta-m2-dev @MbtaAws
@@ -220,7 +307,7 @@ aws cloudformation delete-stack --stack-name theclouders-mbta-dev @MbtaAws
 aws cloudformation wait stack-delete-complete --stack-name theclouders-mbta-dev @MbtaAws
 ```
 
-The two DynamoDB tables, the raw bucket, and the artifact bucket are retained on purpose. Delete them by hand, with the owner's approval, only when nobody needs the data.
+The two DynamoDB tables, the raw bucket, and the artifact stack's bucket are retained on purpose. Delete them by hand, with the owner's approval, only when nobody needs the data. The artifact bucket holds a few megabytes of code, which costs cents a month, so it can stay for a later redeployment.
 
 ## Deployment record
 
@@ -267,3 +354,20 @@ The schedule was enabled at 02:28 UTC. Its first nine runs (02:28 to 02:36 UTC) 
 | Processor batches | 9: 336 received, 336 inserted into `history`, 336 `latest` updates, 0 invalid, 0 failed, 0 duplicates |
 | Tables | `history` 373 (37 from the manual run + 336), `latest` 38 vehicles |
 | Scheduler | `AWS/Scheduler` `InvocationAttemptCount` reported for schedule group `theclouders-mbta-dev-vehicles` |
+
+### Final acceptance check (02:41 to 02:43 UTC)
+
+| Item | Observed |
+| --- | --- |
+| Alarms | All six `OK`. Alarm history for `processor-record-failures`: OK → ALARM at 02:27:24, ALARM → OK at 02:32:24. For `dlq-not-empty`: OK → ALARM at 02:28:45, ALARM → OK at 02:35:45. The other four have stayed `OK` since their first evaluation (02:24 to 02:25) |
+| SNS | Topic `theclouders-mbta-m3-monitoring-alerts`: 0 subscriptions (0 confirmed, 0 pending). Alarm actions reach the topic, but **no email is delivered** until an owner subscribes and confirms ([procedure](#email-alerts-sns)) |
+| Scheduler | `ENABLED`, `rate(1 minute)`. Collector: 10 runs in the 10 minutes before 02:42, 0 failures; Lambda `Errors` 0 |
+| Latest collection | 02:41:55 UTC, 37 records, 1 page, `empty` false |
+| S3 | Newest object `raw/vehicle/2026/12/05/02/vehicle_024153_<request-id>_000.json`, 71,252 bytes, written 02:41:56 UTC |
+| Kinesis | `IncomingRecords` per 5 minutes: 38 (the manual run plus the test record), then 185, 189, 189 |
+| Processor | 11 batches in the 10 minutes before 02:43: 415 received, 415 inserted, 0 failed |
+| DynamoDB | `latest` 39 vehicles, newest `collected_at` 02:42:53 UTC; `history` 637 items |
+| DLQ | Empty |
+| Stacks | `theclouders-mbta-artifacts` `CREATE_COMPLETE`, `theclouders-mbta-dev` `UPDATE_COMPLETE`, `theclouders-mbta-m2-dev` `CREATE_COMPLETE`, `theclouders-mbta-m3-monitoring` `CREATE_COMPLETE` |
+
+The schedule was left enabled for the demo rehearsal. Stop it right after the demo with `Set-MbtaSchedule DISABLED`.
