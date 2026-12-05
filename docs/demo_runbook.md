@@ -170,6 +170,15 @@ Suggested demo order:
 4. The Streamlit dashboard in DynamoDB mode.
 5. The failure path: a bad record goes to the DLQ and raises alarms (next section, or the recorded result below).
 
+### What each member explains
+
+| Member | Part | Key points |
+| --- | --- | --- |
+| Member 1 | Collector (`producer/`, `template.yaml`) | Scheduler calls the Lambda once a minute. Each MBTA page is saved to S3 *before* its records go to Kinesis, so any page can be replayed. Records are partitioned by route. Retries are bounded so one bad minute cannot pile up. An empty overnight page is a success, not an error. |
+| Member 2 | Processor (`processor/`, `infra/m2_processor.yaml`) | Kinesis triggers the Lambda in batches. Writes are idempotent: `history` accepts each `(vehicle_id, collected_at)` once, and `latest` only moves forward in time, so duplicates and replays are harmless. A bad record is retried twice, then recorded in the DLQ and skipped, so it never blocks the stream. History expires after 7 days. |
+| Member 3 | Monitoring and dashboard (`monitoring/`, `dashboard/`) | Custom metrics count records at every stage, so the CloudWatch dashboard shows the same numbers flowing through. Six alarms cover "stopped collecting", errors, failed records, lag, and the DLQ. The Streamlit app reads the `latest` table, so what it shows went through the whole pipeline. |
+| Everyone | Isolation and safety | The AWS account is shared, so every name starts with the stack name, roles sit under `/theclouders/mbta/`, and a guard script checks the account before every deployment. Every deployment was a reviewed change set. |
+
 ## 8. Controlled failure test (optional)
 
 This proves that a bad record is retried, skipped, recorded in the DLQ, and alarmed, without touching real data. It sends one record that is not JSON, labelled as a test:
@@ -215,4 +224,46 @@ The two DynamoDB tables, the raw bucket, and the artifact bucket are retained on
 
 ## Deployment record
 
-Filled in from the first deployment's observed AWS results.
+First deployment, 5 December 2026 (UTC), from commit `806a328` on `m1-demo-deployment`, by the `mbta-aws` profile in `ap-southeast-2`. The deployment guard passed before every stack. Every change set was reviewed before execution and contained only the expected rows.
+
+| Stack | Change set | Result |
+| --- | --- | --- |
+| `theclouders-mbta-artifacts` | 2 × Add | `CREATE_COMPLETE`. Bucket private (all four public-access blocks on), SSE-S3, TLS-only policy |
+| `theclouders-mbta-dev` | 10 × Add, `ScheduleState=DISABLED`, `ApiKeyParameter=/theclouders/mbta/api-key` | `CREATE_COMPLETE`. Schedule confirmed `DISABLED` |
+| `theclouders-mbta-m2-dev` | 7 × Add, real `StreamArn`, key `mbta/processor/dev/processor-9719926f9e87f579.zip` | `CREATE_COMPLETE`. TTL `ENABLED` on `expires_at`; mapping enabled with 2 retries, bisect, `ReportBatchItemFailures`, DLQ destination |
+| `theclouders-mbta-m3-monitoring` | 8 × Add, no `AlertEmail` | `CREATE_COMPLETE`. Six alarms moved from `INSUFFICIENT_DATA` to `OK` |
+| `theclouders-mbta-dev` (update) | 1 × Modify `Schedule`, no replacement | `UPDATE_COMPLETE` at 02:28 UTC. Schedule `ENABLED`, `rate(1 minute)` |
+
+The API key SecureString `/theclouders/mbta/api-key` already existed (Standard, `aws/ssm`, created 30 November 2026). Its value was never read outside the collector. MBTA accepted it: the collector logged a remaining quota of 999 out of 1,000 per minute.
+
+### End-to-end result of the manual run (02:24:50 UTC, 21:24 in Boston)
+
+| Stage | Observed |
+| --- | --- |
+| A. Collector | `{"pages": 1, "published": 37}`, no function error, 4.6 s. Log: `api_success` → `raw_saved` → `page_complete` → `collection_complete` (`published` 37, `empty` false) and the metric line |
+| B. S3 | `raw/vehicle/2026/12/05/02/vehicle_022450_<request-id>_000.json`, 74,036 bytes, SSE-S3, versioned, metadata `collected-at` = `2026-12-05T02:24:50.837Z` |
+| C. Kinesis | `IncomingRecords` = 37 |
+| D. Processor | One batch: `total` 37, `history_inserted` 37, `latest_updated` 37, `invalid` 0, `failed` 0 |
+| E. DynamoDB | `history` 37 items, `latest` 37 items (19 Red, 13 Orange, 5 on bus route 1). `expires_at` exactly 7 days after `collected_at` |
+| F. Dashboard | Streamlit app run headless with `SOURCE=dynamodb`: caption *Source: DynamoDB `theclouders-mbta-m2-dev-latest` (ap-southeast-2)*, 37 vehicles, 3 routes, no errors or warnings |
+| G. Monitoring | Custom metrics in CloudWatch: `CollectionSucceeded` 1, `RecordsPublished` 37, `HistoryInserted` 37, `RecordsFailed` 0 |
+
+Each stage reported the same 37 records.
+
+### Controlled failure test (02:26:13 UTC)
+
+One labelled non-JSON record was put on the stream with partition key `controlled-failure-test`. The processor rejected it three times within one second (`record_validation_failed`, *Invalid Base64, UTF-8, or JSON payload*), each time for exactly that sequence number. The event source mapping then sent one message to `theclouders-mbta-m2-dev-dlq`: condition `RetryAttemptsExhausted`, `approximateInvokeCount` 3, batch size 1, start and end sequence equal to the test record. No real record was affected.
+
+`…-processor-record-failures` went to ALARM at 02:27:24 UTC and `…-dlq-not-empty` at 02:28:45 UTC. Both alarm histories show *Successfully executed action* on the `…-alerts` SNS topic. No email subscription exists, so email delivery itself was not tested. The test message, identified by its sequence number, was then deleted from the DLQ, leaving the queue empty. Both alarms cleared on their own (02:32 and 02:35 UTC), and all six alarms were `OK` at 02:36 UTC.
+
+### Scheduled operation
+
+The schedule was enabled at 02:28 UTC. Its first nine runs (02:28 to 02:36 UTC) all completed, with 0 failures or timeouts:
+
+| Measure | Value |
+| --- | --- |
+| Collector runs, records published | 9 runs, 336 records (37 or 38 per run) |
+| Kinesis `IncomingRecords` | 336 |
+| Processor batches | 9: 336 received, 336 inserted into `history`, 336 `latest` updates, 0 invalid, 0 failed, 0 duplicates |
+| Tables | `history` 373 (37 from the manual run + 336), `latest` 38 vehicles |
+| Scheduler | `AWS/Scheduler` `InvocationAttemptCount` reported for schedule group `theclouders-mbta-dev-vehicles` |

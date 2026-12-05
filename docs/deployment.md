@@ -2,19 +2,19 @@
 
 ## Readiness
 
-The collector is ready for local packaging and Member 2 contract testing. MBTA deploys to the owner's personal AWS account, which it shares with ThinkAlpha. The account is approved for this project, and the MBTA namespace keeps the two workloads apart (see [shared-account isolation](#shared-account-isolation)). `mbta-aws` is the only AWS CLI profile for MBTA work. Each deployment still needs the operator's approval.
+The whole pipeline was deployed on 5 December 2026 and verified end to end with real MBTA data; see the [deployment record](demo_runbook.md#deployment-record). MBTA deploys to the owner's personal AWS account, which it shares with ThinkAlpha. The account is approved for this project, and the MBTA namespace keeps the two workloads apart (see [shared-account isolation](#shared-account-isolation)). `mbta-aws` is the only AWS CLI profile for MBTA work. Each deployment still needs the operator's approval.
 
 | Check | Result |
 | --- | --- |
-| STS `GetCallerIdentity` | Read-only check on 5 December 2026: `mbta-aws` resolves to the approved shared account in Sydney. |
-| Deployment guard | Read-only run on 5 December 2026 passed for `mbta-aws` and reported that stack `theclouders-mbta-dev` does not exist yet. |
-| Kinesis `ListStreams` | User-verified in Sydney on 30 November 2026 after the Paid Plan upgrade. The read succeeded after the earlier explicit SCP denial. |
-| Kinesis `CreateStream`, tagging, and runtime writes | Covered by the deployment results in the [demo runbook](demo_runbook.md#deployment-record). |
-| Bootstrap resources and stream | See the [deployment record](demo_runbook.md#deployment-record). |
+| STS `GetCallerIdentity` | 5 December 2026: `mbta-aws` resolves to the approved shared account in Sydney. |
+| Deployment guard | Passed before each of the five deployments on 5 December 2026, and blocked a different account ID in a negative test. |
+| Stacks | `theclouders-mbta-artifacts`, `theclouders-mbta-dev`, `theclouders-mbta-m2-dev`, and `theclouders-mbta-m3-monitoring` reached `CREATE_COMPLETE`; the schedule update reached `UPDATE_COMPLETE`. |
+| Runtime path | One manual run: 37 records passed through S3, Kinesis, the processor, and both tables, and appeared in the Streamlit dashboard in DynamoDB mode. The schedule has been enabled since 02:28 UTC. |
+| Failure path | A labelled bad record was retried, sent to the DLQ, and raised the record-failure and DLQ alarms. |
 
-ThinkAlpha resources in the shared account are out of scope: never modify, import, tag, or delete them. `ListStreams` and `CreateStream` are distinct Kinesis actions. [Kinesis service authorization](https://docs.aws.amazon.com/service-authorization/latest/reference/list_kinesis.html)
+ThinkAlpha resources in the shared account are out of scope: never modify, import, tag, or delete them.
 
-The local SAM build, rendered CloudFormation template, and processor ZIP are reproducible. The local tests pass. The deployment guard pins the approved account by its SHA-256 fingerprint. See the [live MBTA measurements](mbta_live_capture.md) and [Member 2 handover](member2_handover.md).
+The SAM build, rendered CloudFormation template, and processor ZIP are reproducible, and the local tests pass. The deployment guard pins the approved account by its SHA-256 fingerprint. See the [live MBTA measurements](mbta_live_capture.md) and [Member 2 handover](member2_handover.md).
 
 ## Ownership and IAM
 
