@@ -1,16 +1,23 @@
 import base64
+import io
 import json
+import subprocess
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError
 from cfnlint.decode import cfn_yaml
 
-from processor import handler, reprocess_raw, validator
+from processor import dynamo_writer, handler, reprocess_raw, validator
+from scripts import package_processor
+from scripts import verify_deployment_account as guard
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "sample_data"
@@ -304,6 +311,180 @@ class ReprocessAndInfraTests(unittest.TestCase):
         self.assertTrue(esm_props["BisectBatchOnFunctionError"])
         self.assertEqual(
             resources["ConsumerRole"]["Properties"]["Path"], "/theclouders/mbta/"
+        )
+
+
+class HardeningTests(unittest.TestCase):
+    def test_batch_metrics_and_malformed_items_do_not_stop_the_batch(self) -> None:
+        record = json.loads((FIXTURES / "vehicle_record.synthetic.json").read_bytes())
+        good = _kinesis_item(json.dumps(record).encode(), sequence="10")
+        no_meta = {"kinesis": "not-an-object"}
+        bad_json = _kinesis_item(b"{not json", sequence="11")
+        output = io.StringIO()
+        with (
+            redirect_stdout(output),
+            patch.dict(handler.os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "consumer"}),
+            self.assertLogs(handler.log, level="INFO"),
+        ):
+            result = handler.process_batch(
+                [no_meta, good, bad_json, good],
+                FakeHistoryTable(),
+                FakeLatestTable(),
+            )
+        self.assertEqual(result, {"batchItemFailures": [{"itemIdentifier": "11"}]})
+        [metrics] = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertNotIn("HistoryDuplicates", metrics)
+        definition = metrics["_aws"]["CloudWatchMetrics"][0]
+        self.assertEqual(definition["Namespace"], "TheCloudersMBTA/Processor")
+        self.assertEqual(definition["Dimensions"], [["FunctionName"]])
+        self.assertEqual(metrics["FunctionName"], "consumer")
+        self.assertEqual(
+            {
+                name: metrics[name]
+                for name in (
+                    "RecordsReceived",
+                    "HistoryInserted",
+                    "LatestUpdated",
+                    "RecordsInvalid",
+                    "RecordsFailed",
+                )
+            },
+            {
+                "RecordsReceived": 4,
+                "HistoryInserted": 1,
+                "LatestUpdated": 2,
+                "RecordsInvalid": 2,
+                "RecordsFailed": 1,
+            },
+        )
+
+    def test_history_items_expire_relative_to_collected_at(self) -> None:
+        normalized = validator.validate_and_parse_envelope(
+            {
+                "dataset": "vehicle",
+                "collected_at": "2026-11-29T14:00:05.000Z",
+                "payload": {"id": "v-1"},
+            }
+        )
+        item = dynamo_writer.build_history_item(normalized, 7)
+        expected = datetime(2026, 11, 29, 14, 0, 5, tzinfo=UTC) + timedelta(days=7)
+        self.assertEqual(item["expires_at"], int(expected.timestamp()))
+        self.assertNotIn("expires_at", dynamo_writer.build_history_item(normalized))
+        self.assertNotIn("expires_at", dynamo_writer.build_latest_item(normalized))
+        for value, days in (("", 7), ("3", 3), ("0", None), ("abc", 7)):
+            with self.subTest(value=value):
+                with (
+                    patch.dict(handler.os.environ, {"HISTORY_TTL_DAYS": value}),
+                    self.assertLogs(handler.log, level="INFO"),
+                ):
+                    handler.log.info("probe")
+                    self.assertEqual(handler.history_ttl_days(), days)
+
+    def test_reprocess_skips_an_unreadable_object_and_continues(self) -> None:
+        raw_bytes = (FIXTURES / "mbta_vehicles_response.synthetic.json").read_bytes()
+        mock_s3 = MagicMock()
+        mock_s3.get_paginator.return_value.paginate.return_value = [
+            {
+                "Contents": [
+                    {"Key": "raw/vehicle/a.json"},
+                    {"Key": "raw/vehicle/b.json"},
+                    {"Key": "raw/vehicle/c.json"},
+                ]
+            }
+        ]
+        mock_s3.get_object.side_effect = [
+            RuntimeError("access denied"),
+            {"Body": MagicMock(read=MagicMock(return_value=b"{truncated"))},
+            {
+                "Body": MagicMock(read=MagicMock(return_value=raw_bytes)),
+                "Metadata": {"collected-at": "2026-11-29T14:00:05.000Z"},
+            },
+        ]
+        history_table = FakeHistoryTable()
+        with self.assertLogs(reprocess_raw.log, level="ERROR"):
+            stats = reprocess_raw.reprocess_raw_prefix(
+                bucket="theclouders-raw",
+                prefix="raw/vehicle/",
+                history_table=history_table,
+                latest_table=FakeLatestTable(),
+                s3_client=mock_s3,
+                history_ttl_days=7,
+            )
+        self.assertEqual(stats["files_scanned"], 3)
+        self.assertEqual(stats["files_failed"], 2)
+        self.assertEqual(stats["records_written"], 1)
+        [item] = history_table.items.values()
+        self.assertIn("expires_at", item)
+
+    def test_m2_template_hardening_and_namespace(self) -> None:
+        template = cfn_yaml.loads(
+            (ROOT / "infra" / "m2_processor.yaml").read_text(encoding="utf-8")
+        )
+        resources = template["Resources"]
+        self.assertEqual(list(guard.namespace_violations(resources)), [])
+        history = resources["HistoryTable"]
+        self.assertEqual(
+            history["Properties"]["TimeToLiveSpecification"],
+            {"AttributeName": "expires_at", "Enabled": True},
+        )
+        for name in ("HistoryTable", "LatestTable"):
+            self.assertEqual(resources[name]["DeletionPolicy"], "RetainExceptOnCreate")
+            self.assertEqual(resources[name]["UpdateReplacePolicy"], "Retain")
+        variables = resources["ProcessorFunction"]["Properties"]["Environment"][
+            "Variables"
+        ]
+        self.assertEqual(variables["HISTORY_TTL_DAYS"], {"Ref": "HistoryRetentionDays"})
+        for name, resource in resources.items():
+            tags = resource["Properties"].get("Tags")
+            if tags is not None:
+                self.assertEqual(
+                    {tag["Key"]: tag["Value"] for tag in tags},
+                    {"Project": "TheCloudersMBTA", "Environment": "dev"},
+                    name,
+                )
+
+
+class PackagingTests(unittest.TestCase):
+    def test_processor_zip_is_reproducible_and_self_contained(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            first = package_processor.build(Path(directory, "a.zip"))
+            second = package_processor.build(Path(directory, "b.zip"))
+            self.assertEqual(first["sha256"], second["sha256"])
+            self.assertEqual(
+                first["key"],
+                f"mbta/processor/dev/processor-{first['sha256'][:16]}.zip",
+            )
+            # The Lambda handler must import from the zip alone, without producer/.
+            probe = (
+                "import sys; sys.path[:0] = [sys.argv[1]]; "
+                "import processor.handler as h; "
+                "assert h.lambda_handler({'Records': []}, None) == "
+                "{'batchItemFailures': []}"
+            )
+            subprocess.run(
+                [sys.executable, "-I", "-c", probe, first["zip"]],
+                check=True,
+                capture_output=True,
+                cwd=directory,
+            )
+
+    def test_bootstrap_bucket_stays_in_the_namespace(self) -> None:
+        template = cfn_yaml.loads(
+            (ROOT / "infra" / "bootstrap.yaml").read_text(encoding="utf-8")
+        )
+        resources = template["Resources"]
+        self.assertEqual(list(guard.namespace_violations(resources)), [])
+        bucket = resources["ArtifactBucket"]
+        self.assertEqual(bucket["DeletionPolicy"], "RetainExceptOnCreate")
+        self.assertTrue(
+            all(bucket["Properties"]["PublicAccessBlockConfiguration"].values())
+        )
+        statement = resources["ArtifactBucketPolicy"]["Properties"]["PolicyDocument"][
+            "Statement"
+        ][0]
+        self.assertEqual(
+            (statement["Effect"], statement["Condition"]),
+            ("Deny", {"Bool": {"aws:SecureTransport": "false"}}),
         )
 
 

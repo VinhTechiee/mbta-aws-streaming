@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import unittest
+from contextlib import redirect_stdout
 from copy import deepcopy
 from datetime import UTC, datetime
 from email.message import Message
@@ -521,6 +522,45 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(self.s3.put_object.call_args.kwargs["Body"], body)
             self.kinesis.put_records.assert_not_called()
 
+    def metric_lines(self, run):
+        output = io.StringIO()
+        with (
+            redirect_stdout(output),
+            self.assertLogs(handler.log, level="INFO") as logs,
+        ):
+            try:
+                run()
+            except handler.CollectionError:
+                pass
+        return [json.loads(line) for line in output.getvalue().splitlines()], logs
+
+    def test_metrics_separate_empty_success_from_failure(self):
+        with patch.dict(
+            handler.os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "collector-fn"}
+        ):
+            empty, logs = self.metric_lines(
+                lambda: self.collect(Mock(return_value=b'{"data": []}'))
+            )
+            full, _ = self.metric_lines(lambda: self.collect())
+            self.s3.put_object.side_effect = RuntimeError(SECRET)
+            failed, _ = self.metric_lines(lambda: self.collect())
+        [empty], [full], [failed] = empty, full, failed
+        definition = empty["_aws"]["CloudWatchMetrics"][0]
+        self.assertEqual(definition["Namespace"], "TheCloudersMBTA/Collector")
+        self.assertEqual(definition["Dimensions"], [["FunctionName"]])
+        self.assertEqual(
+            {metric["Name"] for metric in definition["Metrics"]},
+            {"CollectionSucceeded", "EmptyCollection", "RecordsPublished"},
+        )
+        counts = ("CollectionSucceeded", "EmptyCollection", "RecordsPublished")
+        self.assertEqual([empty[name] for name in counts], [1, 1, 0])
+        self.assertEqual([full[name] for name in counts], [1, 0, 1])
+        self.assertEqual([failed[name] for name in counts], [0, 0, 0])
+        self.assertEqual(empty["FunctionName"], "collector-fn")
+        self.assertNotIn(SECRET, json.dumps(failed))
+        completion = [line for line in logs.output if "collection_complete" in line]
+        self.assertIn('"empty": true', completion[0])
+
     def test_empty_page_is_archived_without_kinesis_call(self):
         self.assertEqual(
             self.collect(Mock(return_value=b'{"data": []}')),
@@ -710,6 +750,23 @@ class LambdaTests(unittest.TestCase):
             ):
                 handler.lambda_handler({}, self.context)
         run.assert_not_called()
+
+    def test_empty_parameter_uses_anonymous_quota_without_ssm(self):
+        self.clients["kinesis"].put_records.return_value = kinesis_result(ACK)
+        with (
+            patch.dict(handler.os.environ, {"API_KEY_PARAMETER": ""}),
+            patch.object(
+                handler.OPENER, "open", return_value=http_response(RAW)
+            ) as send,
+            patch.object(handler, "utc", return_value=STAMP),
+            self.assertLogs(handler.log, level="INFO") as logs,
+        ):
+            self.assertEqual(
+                handler.lambda_handler({}, self.context), {"published": 1, "pages": 1}
+            )
+        self.clients["ssm"].get_parameter.assert_not_called()
+        self.assertIsNone(send.call_args.args[0].get_header("X-api-key"))
+        self.assertIn('"event": "api_key_not_configured"', "\n".join(logs.output))
 
     def test_ssm_error_is_redacted_and_empty_route_config_fails_before_aws(self):
         self.clients["ssm"].get_parameter.side_effect = RuntimeError(SECRET)

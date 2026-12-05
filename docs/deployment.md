@@ -2,41 +2,58 @@
 
 ## Readiness
 
-The collector is ready for local packaging and Member 2 contract testing. Cloud deployment is on hold until the dedicated TheClouders project exists, its account ID is confirmed, and the operator approves resource creation. The current `mbta-aws` profile resolves to the protected ThinkAlpha account.
+The collector is ready for local packaging and Member 2 contract testing. MBTA deploys to the owner's personal AWS account, which it shares with ThinkAlpha. The account is approved for this project, and the MBTA namespace keeps the two workloads apart (see [shared-account isolation](#shared-account-isolation)). `mbta-aws` is the only AWS CLI profile for MBTA work. Each deployment still needs the operator's approval.
 
 | Check | Result |
 | --- | --- |
-| STS `GetCallerIdentity` | Read-only check on 30 November 2026 verified that `mbta-aws` still resolves to ThinkAlpha. |
+| STS `GetCallerIdentity` | Read-only check on 5 December 2026: `mbta-aws` resolves to the approved shared account in Sydney. |
+| Deployment guard | Read-only run on 5 December 2026 passed for `mbta-aws` and reported that stack `theclouders-mbta-dev` does not exist yet. |
 | Kinesis `ListStreams` | User-verified in Sydney on 30 November 2026 after the Paid Plan upgrade. The read succeeded after the earlier explicit SCP denial. |
-| Kinesis `CreateStream`, tagging, and runtime writes | Unverified. Review each required action for the intended role in the dedicated account after approval. |
-| TheClouders project account, bootstrap resources, and stream | Pending account confirmation and approval. |
+| Kinesis `CreateStream`, tagging, and runtime writes | Covered by the deployment results in the [demo runbook](demo_runbook.md#deployment-record). |
+| Bootstrap resources and stream | See the [deployment record](demo_runbook.md#deployment-record). |
 
-Treat the ThinkAlpha account and its resources as protected. `ListStreams` and `CreateStream` are distinct Kinesis actions. [Kinesis service authorization](https://docs.aws.amazon.com/service-authorization/latest/reference/list_kinesis.html)
+ThinkAlpha resources in the shared account are out of scope: never modify, import, tag, or delete them. `ListStreams` and `CreateStream` are distinct Kinesis actions. [Kinesis service authorization](https://docs.aws.amazon.com/service-authorization/latest/reference/list_kinesis.html)
 
-The local SAM build, rendered CloudFormation template, and collector ZIP are ready. The original 42 tests and five Task 05 regression tests pass. The deployment account pin is parked at `UNCONFIRMED`. See the [live MBTA measurements](mbta_live_capture.md) and [Member 2 handover](member2_handover.md).
+The local SAM build, rendered CloudFormation template, and processor ZIP are reproducible. The local tests pass. The deployment guard pins the approved account by its SHA-256 fingerprint. See the [live MBTA measurements](mbta_live_capture.md) and [Member 2 handover](member2_handover.md).
 
 ## Ownership and IAM
 
-Use the following names and the tags `Project=TheClouders` and `Workload=MBTA` on stacks and taggable resources. The same-account service roles in the template use IAM path `/theclouders/mbta/`.
+Use the following names and the tags `Project=TheCloudersMBTA` and `Environment=dev` on stacks and taggable resources. The same-account service roles in the templates use IAM path `/theclouders/mbta/`.
 
 | Component | Dedicated name |
 | --- | --- |
+| Artifact stack and bucket | `theclouders-mbta-artifacts` and `theclouders-mbta-artifacts-<account-id>-ap-southeast-2` ([bootstrap.yaml](../infra/bootstrap.yaml)) |
 | Collector CloudFormation stack | `theclouders-mbta-dev` |
 | Raw archive | `theclouders-mbta-dev-<account-id>-ap-southeast-2-raw` |
 | Stream, Scheduler group and schedule | `theclouders-mbta-dev-vehicles` |
 | Lambda and log group | `theclouders-mbta-dev-collector` and `/aws/lambda/theclouders-mbta-dev-collector` |
 | Lambda and Scheduler roles | `theclouders-mbta-dev-collector-role` and `theclouders-mbta-dev-scheduler-role` |
-| Parameter Store SecureString | `/theclouders/mbta/api-key` |
-| Proposed bootstrap stack and SAM artifact bucket | `theclouders-mbta-bootstrap` and `theclouders-mbta-<account-id>-ap-southeast-2-artifacts` |
-| Proposed CloudFormation execution and programmatic deployer roles | `theclouders-mbta-dev-cfn-role` and `theclouders-mbta-dev-deployer-role` under the same IAM path |
-| Proposed Member 2 stack, consumer role and table namespace | `theclouders-mbta-m2-dev`, `theclouders-mbta-m2-dev-consumer-role`, and `theclouders-mbta-m2-dev-*` |
+| Optional Parameter Store SecureString | `/theclouders/mbta/api-key` |
+| Member 2 stack | `theclouders-mbta-m2-dev`: `-consumer` Lambda and role, `-history` and `-latest` tables, `-dlq` queue |
+| Member 3 monitoring stack | `theclouders-mbta-m3-monitoring`: `-alerts` topic, `-pipeline` dashboard, six `theclouders-mbta-m3-monitoring-*` alarms |
 
-- **Project isolation.** AWS New Experience assigns one account to each project. Confirm the dedicated TheClouders project and its account ID in AWS Settings before provisioning. Project creation requires separate approval. [AWS project accounts](https://docs.aws.amazon.com/accounts/latest/reference/create-project.html)
-- **Programmatic isolation.** New Experience supports custom IAM roles and IAM users for programmatic access. Use short-lived role sessions for deployment and dedicated service roles for CloudFormation, Lambda, Scheduler, and M2. AWS manages human console roles and provides project members with administrator access. Keep the managed human roles and Role Manager settings intact. [New Experience access management](https://docs.aws.amazon.com/accounts/latest/reference/sign-up-for-aws.html) · [IAM role manager](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_role-manager.html)
-- **Deployment permissions.** Scope the deployer to the collector stack, the SAM artifact prefix, and `iam:PassRole` for the exact CloudFormation role, conditioned on `iam:PassedToService=cloudformation.amazonaws.com`. Scope the CloudFormation role's provisioning and tagging actions to these resources where supported. Limit its `iam:PassRole` to the exact Lambda and Scheduler roles and their services. Where resource-level permissions are unavailable, review the supported request conditions for the action. Restrict access to operate the stack since CloudFormation reuses its associated role on later operations. [CloudFormation service role](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-iam-servicerole.html) · [IAM PassRole](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html)
-- **Runtime permissions.** The collector archives to `raw/vehicle/`, publishes to its stream, reads its own SecureString, and writes to its own log group. Scheduler trust is scoped to its group and account, and its role can invoke only the collector. Give M2 its own role scoped to the `StreamArn` output and its DynamoDB resources. M2 consumes the existing [vehicle record contract](record_schema.md) with the existing partition key rule.
+- **Shared account.** MBTA shares the owner's personal account with ThinkAlpha, so the account boundary does not separate the two workloads. The MBTA namespace does. Create, change, or delete only resources inside it, and leave account-wide settings to the account owner. See [shared-account isolation](#shared-account-isolation).
+- **Programmatic access.** `mbta-aws` signs in with a short-lived `aws login --profile mbta-aws` session. CloudFormation deploys with that session's permissions. No separate CloudFormation service role exists yet; the stacks pass no `--role-arn`. A scoped CloudFormation role is a later hardening step that needs the account owner's approval.
+- **Runtime permissions.** Each Lambda has its own role under `/theclouders/mbta/`. The collector archives to `raw/vehicle/`, publishes to its stream, writes to its own log group, and reads its own SecureString only when `ApiKeyParameter` is set. Scheduler trust is scoped to its group and account, and its role can invoke only the collector. The M2 consumer role is scoped to the `StreamArn` parameter, its two tables, its DLQ, and its log group. M2 consumes the existing [vehicle record contract](record_schema.md) with the existing partition key rule.
+
+### Shared-account isolation
+
+| Boundary | MBTA rule | Enforced by |
+| --- | --- | --- |
+| Account | Only the approved account. The repository is public, so the ID stays out of Git and is supplied at deployment time. | Guard: SHA-256 fingerprint, then STS for `mbta-aws` in Sydney. Run it before every deployment, including M2 and M3. |
+| Stacks | `theclouders-mbta-artifacts`, `theclouders-mbta-dev`, `theclouders-mbta-m2-dev`, and `theclouders-mbta-m3-monitoring` only | Collector: template condition on stack name and Region. Others: their deployment commands |
+| Physical names | Every named resource in all four templates derives from the stack name | Guard: namespace check on the collector. Tests: the same check on the M2, M3, and bootstrap templates |
+| IAM | Roles under `/theclouders/mbta/`, scoped to MBTA resources | Guard and tests: IAM path. Tests: collector policy scope |
+| Parameters | Parameter Store names under `/theclouders/mbta/` | `ApiKeyParameter` pattern |
+| Ownership | Stacks and taggable resources carry `Project=TheCloudersMBTA` and `Environment=dev` | Guard: an existing `theclouders-mbta-dev` stack without both tags blocks deployment |
+
+Account-wide quotas are shared with ThinkAlpha, including Lambda concurrency and Kinesis shard limits. On 5 December 2026 the account's Lambda concurrency quota was 400, so the collector's reserved concurrency of 1 is safe. Activate `Project` as a cost allocation tag to separate MBTA spend in Cost Explorer.
+
+Two older stacks from an earlier bootstrap attempt, `theclouders-bootstrap-identity-dev` and `theclouders-mbta-bootstrap-dev` (`REVIEW_IN_PROGRESS`), are not used by this procedure. Leave them for the account owner to review; do not execute or delete them.
 
 ## SAM deployment procedure
+
+The [demo runbook](demo_runbook.md) has the full PowerShell sequence for all three stacks, the end-to-end checks, and how to stop the pipeline. The rules below apply to every step.
 
 ### Local build
 
@@ -45,66 +62,16 @@ Run from the repository root with Python 3.12 on `PATH`, SAM CLI installed, and 
 ```powershell
 sam build --template-file template.yaml --no-cached
 python scripts/render_console_template.py template.console.json
-cfn-lint --template template.yaml template.console.json
+cfn-lint --template template.yaml template.console.json infra/m2_processor.yaml infra/bootstrap.yaml monitoring/monitoring.yaml
 ```
 
-### Review and execution after approval
+### Rules for every deployment
 
-1. Obtain the confirmed, dedicated TheClouders account ID and approval for cloud discovery. In a reviewed change, replace `UNCONFIRMED` in `Parameters.TheCloudersAccountId.AllowedValues` with that single quoted account ID. Rebuild the artifacts. The guard compares the operator-supplied ID with the template and the STS result for the fixed profile and Region. It independently rejects the known ThinkAlpha account. The CloudFormation rule rejects the placeholder, and the template condition limits every resource and output to the pinned account, Sydney, and the exact collector stack name. Treat the account pin as fixed once the stack exists. CloudFormation can remove resources when their condition changes to false. [CloudFormation conditions](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/conditions-section-structure.html)
-2. Confirm that the approved bootstrap resources exist, including the private, encrypted, tagged artifact bucket in Sydney and the scoped CloudFormation execution role. Confirm that the deployment session for `mbta-aws` has scoped deployer permissions. Provisioning any bootstrap resource or changing IAM requires explicit approval. Using separate bootstrap resources lets SAM package the collector without a shared SAM-managed bucket.
-3. Have an authorized operator create the MBTA API key as a Standard SecureString at `/theclouders/mbta/api-key` in the same Sydney project. Enter the secret through the authenticated Parameter Store console. Keep the value out of command arguments, the template, and logs. Confirm only parameter metadata. The collector uses the default AWS-managed `aws/ssm` key.
-4. Run the guard before scoped discovery. Check the exact stack name, both workload tags if it exists, and ownership of the artifact bucket and execution role. After approval for artifact upload and change-set creation, run the guard again immediately before SAM, with the schedule disabled. This writes to S3 and CloudFormation and can create a stack record in `REVIEW_IN_PROGRESS`. [SAM deploy reference](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-cli-command-reference-sam-deploy.html)
-
-```powershell
-$MbtaAws = @('--profile', 'mbta-aws', '--region', 'ap-southeast-2')
-$MbtaStack = 'theclouders-mbta-dev'
-$MbtaAccount = '<verified TheClouders project account ID>'
-$MbtaArtifacts = "theclouders-mbta-${MbtaAccount}-ap-southeast-2-artifacts"
-$MbtaCloudFormationRole = "arn:aws:iam::${MbtaAccount}:role/theclouders/mbta/theclouders-mbta-dev-cfn-role"
-
-function Confirm-TheCloudersAccount {
-    python scripts/verify_deployment_account.py --expected-account $MbtaAccount --check-build
-    if ($LASTEXITCODE -ne 0) { throw 'TheClouders account verification failed.' }
-}
-
-& {
-    Confirm-TheCloudersAccount
-    aws cloudformation describe-stacks --stack-name $MbtaStack @MbtaAws
-}
-
-# Run separately after reviewing ownership and obtaining change-set approval.
-& {
-    Confirm-TheCloudersAccount
-    sam deploy --template-file .aws-sam/build/template.yaml @MbtaAws `
-      --stack-name $MbtaStack --s3-bucket $MbtaArtifacts --s3-prefix mbta/collector/dev `
-      --role-arn $MbtaCloudFormationRole --capabilities CAPABILITY_NAMED_IAM `
-      --tags Project=TheClouders Workload=MBTA `
-      --parameter-overrides "TheCloudersAccountId=$MbtaAccount" ScheduleState=DISABLED `
-      --no-execute-changeset
-}
-```
-
-5. Set `$MbtaChangeSet` to the returned change-set ARN. Confirm the role in the SAM command, and review the change set's stack name, resource changes and replacements, tags, and `ScheduleState`. Execute the exact reviewed ARN after explicit approval.
-
-```powershell
-& {
-    Confirm-TheCloudersAccount
-    aws cloudformation describe-change-set --change-set-name $MbtaChangeSet --stack-name $MbtaStack @MbtaAws
-}
-
-# Run separately after explicit execution approval.
-& {
-    Confirm-TheCloudersAccount
-    aws cloudformation execute-change-set --change-set-name $MbtaChangeSet --stack-name $MbtaStack @MbtaAws
-    if ($LASTEXITCODE -ne 0) { throw 'Change-set execution failed.' }
-    # For first deployment. Use stack-update-complete for an update.
-    aws cloudformation wait stack-create-complete --stack-name $MbtaStack @MbtaAws
-    if ($LASTEXITCODE -ne 0) { throw 'Stack completion could not be verified.' }
-    aws cloudformation describe-stacks --stack-name $MbtaStack --query 'Stacks[0].{Role:RoleARN,Outputs:Outputs}' @MbtaAws
-}
-```
-
-6. Give M2 the returned `StreamArn`. Allow S3 versioning to propagate, then separately obtain approval for one manual Lambda invocation. Confirm the raw archive, collector completion log, and M2 processing before requesting approval for a change set that sets `ScheduleState=ENABLED`. The [collector runbook](runbook.md) covers failures and replay.
+1. **Verify the account first.** Read the approved account ID from `aws sts get-caller-identity --profile mbta-aws` and keep it out of Git. Run `python scripts/verify_deployment_account.py --expected-account $MbtaAccount --check-build` before each deployment. The guard accepts the ID only if its SHA-256 fingerprint matches the one pinned in the script and STS for `mbta-aws` in Sydney returns the same account. Changing the fingerprint requires a reviewed commit. The guard also blocks a template that weakens the account, Region, and stack-name condition, names a resource outside the stack namespace, or places an IAM role outside `/theclouders/mbta/`. It stops if a `theclouders-mbta-dev` stack exists without both MBTA tags. `TheCloudersAccountId` has no default; pass the same account ID on every collector deployment, because CloudFormation removes resources when their condition changes to false. [CloudFormation conditions](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/conditions-section-structure.html)
+2. **Create change sets, review, then execute.** Use `--no-execute-changeset` (SAM) or `--no-execute-changeset` with `aws cloudformation deploy`, review the resource list, replacements, tags, and parameters, then execute the exact change set. Never delete or import a resource to resolve a conflict.
+3. **Deploy in order with the schedule disabled.** Artifacts, then the collector with `ScheduleState=DISABLED`, then M2 with the collector's `StreamArn` output, then monitoring. Enable the schedule only after all three stacks are complete and a manual invocation has passed end to end.
+4. **API key is optional.** Without one, deploy with `ApiKeyParameter=''`: the collector calls MBTA anonymously (20 requests per minute, enough for one poll a minute) and its role gets no Parameter Store access. To add a key later, an authorized operator creates a Standard SecureString at `/theclouders/mbta/api-key` through the Parameter Store console, keeping the value out of command arguments and logs, and redeploys with `ApiKeyParameter=/theclouders/mbta/api-key`.
+5. **Email alerts are optional.** Pass `AlertEmail` to the monitoring stack only with the owner's address and consent. AWS then sends a confirmation email; alerts arrive only after the owner clicks **Confirm subscription**.
 
 ## Sydney cost estimate
 
@@ -122,4 +89,4 @@ About **US$14.17 per 30-day month** at public Sydney list rates checked on 29 No
 
 The individual rows are rounded. A launched shard alone costs **US$13.25 per 30 days** with the schedule disabled. S3 steady-state storage includes up to roughly 60 days of bytes under the versioned lifecycle. A bootstrap artifact bucket holding 0.1 GiB with ten monthly PUTs adds under US$0.01. AWS-managed keys have no monthly key fee. Add US$0.03 per 10,000 billable symmetric KMS requests, including eligible Kinesis and Parameter Store activity. Retries, replay, extra pages, optional monitoring, and transfers can add charges. Scheduler's published allowance covers 14 million invocations per month when available. [Sydney Kinesis prices](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonKinesis/current/ap-southeast-2/index.json) · [S3](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/ap-southeast-2/index.json) · [Lambda](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSLambda/current/ap-southeast-2/index.json) · [CloudWatch](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonCloudWatch/current/ap-southeast-2/index.json) · [EventBridge](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSEvents/current/ap-southeast-2/index.json) · [Scheduler allowance](https://aws.amazon.com/eventbridge/pricing/) · [KMS](https://aws.amazon.com/kms/pricing/) · [Parameter Store](https://aws.amazon.com/systems-manager/pricing/)
 
-M2 runs in a separate stack. As a write-only sizing example, two one-unit Sydney DynamoDB Standard on-demand writes per record add about **US$1.84 per month** under the same volume. Estimate M2 compute, reads, storage, and any enhanced fan-out after its settings are known. [Sydney DynamoDB prices](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonDynamoDB/current/ap-southeast-2/index.json)
+M2 runs in a separate stack. With the default routes (Red, Orange, and bus 1, about 60 to 90 vehicles a minute in service hours), each record costs one write unit in `history`, one in `latest`, and up to two more in its `RouteIndex` index when the index key changes. That is roughly 5 to 16 million write units a month, or about **US$4 to US$11 per month** at the Sydney on-demand rate used above (about US$0.71 per million). History items expire 7 days after `collected_at` through DynamoDB TTL, so storage stays small. The monitoring stack adds six standard alarms (about US$0.60 per month) and one dashboard, and the collector and processor publish eight custom metrics. CloudWatch's free tier covers ten alarms, ten custom metrics, and three dashboards per account, but the account is shared, so ThinkAlpha may already use part of it. Measure the real numbers in Cost Explorer with the `Project` tag after a day of running. [Sydney DynamoDB prices](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonDynamoDB/current/ap-southeast-2/index.json)

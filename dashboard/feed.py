@@ -98,7 +98,7 @@ class LiveFeed:
         import requests
 
         headers = {**D.mbta_headers(), "Accept": "text/event-stream"}
-        with requests.get(D.MBTA_URL, params={"include": "route,trip,stop"}, headers=headers, stream=True, timeout=(10, 60)) as resp:
+        with requests.get(D.MBTA_URL, params=D.mbta_params(), headers=headers, stream=True, timeout=(10, 60)) as resp:
             if resp.status_code != 200:
                 raise RuntimeError(f"stream refused: HTTP {resp.status_code}")
             self.connected = True

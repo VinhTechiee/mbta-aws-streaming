@@ -1,6 +1,6 @@
 # Member 2 handover
 
-M1 publishes one UTF-8 JSON observation per Kinesis record. See the [v1 wire contract](record_schema.md) for the exact fields and the [live MBTA measurements](mbta_live_capture.md) for observed nulls, enrichment, and sizes. The integration can be tested locally now. M1 will supply the actual `StreamArn` output once deployment in the dedicated TheClouders account is approved and complete. The planned Sydney stream has one provisioned shard and 24 hours of retention.
+M1 publishes one UTF-8 JSON observation per Kinesis record. See the [v1 wire contract](record_schema.md) for the exact fields and the [live MBTA measurements](mbta_live_capture.md) for observed nulls, enrichment, and sizes. The integration can be tested locally now. M1 will supply the actual `StreamArn` output once the approved deployment to the shared MBTA account is complete. The planned Sydney stream has one provisioned shard and 24 hours of retention.
 
 ## Consumer contract
 
@@ -22,4 +22,4 @@ Use the [single-record Kinesis fixture](../sample_data/kinesis_event.synthetic.j
 | `205` | Base64 decodes to invalid JSON | Report sequence 205 under partial batch failure handling. |
 | `206` | Later collection of the same source instant as 201 | Insert history and update the latest-state tiebreaker when processed. Replay is idempotent. |
 
-After an approved deployment, confirm the `StreamArn` against the collector stack and its `Project=TheClouders` and `Workload=MBTA` tags. Keep the consumer role scoped to that stream and the Member 2 storage resources. An approved smoke test should verify the archived page, M1 publication counts, M2 history and latest state, and handling of a duplicate before the schedule is enabled. [Deployment review](deployment.md#review-and-execution-after-approval)
+After an approved deployment, confirm the `StreamArn` against the collector stack and its `Project=TheCloudersMBTA` and `Environment=dev` tags. Keep the consumer role scoped to that stream and the Member 2 storage resources. An approved smoke test should verify the archived page, M1 publication counts, M2 history and latest state, and handling of a duplicate before the schedule is enabled. [Deployment rules](deployment.md#rules-for-every-deployment)

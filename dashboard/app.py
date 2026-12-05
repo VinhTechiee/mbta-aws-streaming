@@ -8,7 +8,7 @@ The page (page_live.py) only reads the engine's latest state, every SCREEN_SECON
 
 import streamlit as st
 
-from data_sources import DEFAULT_REGION, DEFAULT_TABLE, FRESH_MINUTES, source_name
+from data_sources import FRESH_MINUTES, region, source_name, table_name
 from feed import LiveFeed
 from page_live import render_live
 from realtime import Engine
@@ -30,9 +30,13 @@ feed = live_feed()
 
 st.title("🚇 MBTA Live Vehicles")
 if source_name() == "dynamodb":
-    st.caption(f"Source: DynamoDB `{DEFAULT_TABLE}` ({DEFAULT_REGION}) · vehicles seen in the last {FRESH_MINUTES} min")
+    st.caption(f"Source: DynamoDB `{table_name()}` ({region()}) · vehicles seen in the last {FRESH_MINUTES} min")
 else:
-    st.caption("Source: MBTA V3 API (direct) · set `SOURCE=dynamodb` to read the AWS pipeline")
+    st.caption("Source: MBTA V3 API (direct)")
+    st.warning(
+        "Direct MBTA mode does not read the AWS pipeline, so it is not evidence that the pipeline works. "
+        "Set `SOURCE=dynamodb` to show data that went through the collector, Kinesis, the processor and DynamoDB."
+    )
 
 
 @st.fragment(run_every=SCREEN_SECONDS)

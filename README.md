@@ -11,6 +11,7 @@ Member 1 polls MBTA V3 vehicle data every minute when the schedule is enabled. T
 - [Sydney deployment readiness, SAM procedure, and cost estimate](docs/deployment.md)
 - [Member 3 dashboard and monitoring: what was built and how to run it](docs/member3_dashboard.md)
 - [Member 3 handover to the team: deploying the whole pipeline to AWS, step by step](docs/member3_to_all_handover.md)
+- [Demo runbook: deploy, verify end to end, present, and stop (PowerShell)](docs/demo_runbook.md)
 
 ## Local verification
 
@@ -19,10 +20,10 @@ Run from the repository root with Python 3.12. The same checks run on GitHub pul
 ```sh
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
-python -m ruff check --select E4,E7,E9,F,I --target-version py312 producer tests scripts capture_vehicle.py
-python -m ruff format --check --target-version py312 producer tests scripts capture_vehicle.py
+python -m ruff check --select E4,E7,E9,F,I --target-version py312 producer processor tests scripts capture_vehicle.py
+python -m ruff format --check --target-version py312 producer processor tests scripts capture_vehicle.py
 python scripts/render_console_template.py template.console.json
-cfn-lint --template template.yaml template.console.json
+cfn-lint --template template.yaml template.console.json infra/m2_processor.yaml infra/bootstrap.yaml monitoring/monitoring.yaml
 ```
 
 Tests use checked-in synthetic fixtures, mocked AWS clients, and in-memory HTTP responses. `template.yaml` is the SAM source. The console template is generated locally from it, with the Lambda ZIP location supplied as parameters.
@@ -47,7 +48,14 @@ A Cloud Computing mini-project that collects live MBTA vehicle data, processes a
 
 `MBTA API → Data Collection → Streaming → Processing & Storage → Dashboard & Monitoring`
 
-The final AWS architecture and service configurations will be confirmed before implementation.
+```text
+EventBridge Scheduler (1 min) → Collector Lambda → S3 raw archive
+                                       └→ Kinesis (1 shard) → Processor Lambda → DynamoDB history + latest → Streamlit dashboard
+                                                                     └→ SQS DLQ (failed records)
+CloudWatch: custom collector and processor metrics, Lambda, Kinesis, SQS and DynamoDB metrics → 6 alarms → SNS (optional email)
+```
+
+Everything runs in Sydney (`ap-southeast-2`) in four stacks: `theclouders-mbta-artifacts`, `theclouders-mbta-dev` (M1), `theclouders-mbta-m2-dev` (M2), and `theclouders-mbta-m3-monitoring` (M3).
 
 ## Collaboration
 
@@ -57,4 +65,4 @@ The final AWS architecture and service configurations will be confirmed before i
 
 ## Status
 
-**Planning & environment setup** — implementation in progress.
+**Integrated and deployable.** All three members' parts are implemented, tested together, and deployed by the procedure in the [demo runbook](docs/demo_runbook.md), which also records what was verified in AWS.

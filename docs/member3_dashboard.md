@@ -116,12 +116,19 @@ These come from [member3_handover.md](member3_handover.md):
 
 | Item | Watches | Fires when |
 | --- | --- | --- |
-| `mbta-collector-stopped` alarm | Kinesis `IncomingRecords` on `theclouders-mbta-dev-vehicles` | No records arrive for 5 minutes |
-| `mbta-collector-errors` alarm | Lambda `Errors` on `theclouders-mbta-dev-collector` | Any collector error in 5 minutes |
-| `mbta-processor-errors` alarm | Lambda `Errors` on `theclouders-mbta-m2-dev-consumer` | Any consumer error in 5 minutes |
-| `mbta-pipeline` dashboard | Kinesis records, Lambda invocations and errors, DynamoDB writes | (charts only) |
+Every name starts with the stack name, `theclouders-mbta-m3-monitoring`.
 
-Alarms email the address given at deploy time, through the SNS topic `mbta-alerts`. Deploy steps are in [monitoring/README.md](../monitoring/README.md).
+| Item | Watches | Fires when |
+| --- | --- | --- |
+| `…-collector-not-collecting` alarm | `TheCloudersMBTA/Collector` `CollectionSucceeded` on `theclouders-mbta-dev-collector` | No successful collection in 5 minutes (empty overnight pages still count as success) |
+| `…-collector-errors` alarm | Lambda `Errors` on `theclouders-mbta-dev-collector` | Any collector error in 5 minutes |
+| `…-processor-errors` alarm | Lambda `Errors` on `theclouders-mbta-m2-dev-consumer` | A whole processor batch failed in 5 minutes |
+| `…-processor-record-failures` alarm | `TheCloudersMBTA/Processor` `RecordsFailed` | Any record failed in 5 minutes |
+| `…-consumer-lag` alarm | Lambda `IteratorAge` (maximum) on the processor | The processor is more than 5 minutes behind |
+| `…-dlq-not-empty` alarm | SQS `ApproximateNumberOfMessagesVisible` on `theclouders-mbta-m2-dev-dlq` | A record used up its retries |
+| `…-pipeline` dashboard | Alarm status, collector runs, records at each stage, failures and DLQ, lag, DynamoDB writes, Scheduler | (charts only) |
+
+Alarms notify the SNS topic `…-alerts`. Email is optional: give `AlertEmail` at deploy time and confirm the subscription. Deploy steps are in [monitoring/README.md](../monitoring/README.md).
 
 ## Changes from the first draft
 

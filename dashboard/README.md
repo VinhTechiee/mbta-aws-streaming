@@ -40,8 +40,11 @@ Point it at Member 2's latest-state table (needs AWS credentials with read acces
 
 ```powershell
 $env:SOURCE = "dynamodb"
+$env:AWS_PROFILE = "mbta-aws"
 streamlit run dashboard/app.py
 ```
+
+Only `SOURCE=dynamodb` shows data that went through the AWS pipeline. Direct `mbta` mode shows a warning banner, because it bypasses AWS and is not evidence that the pipeline works.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -50,6 +53,7 @@ streamlit run dashboard/app.py
 | `AWS_REGION` | `ap-southeast-2` | Region of the table |
 | `FRESH_MINUTES` | `10` | Hide vehicles not updated within this many minutes |
 | `MBTA_API_KEY` | (none) | Optional MBTA key. Turns on the push stream in `mbta` mode |
+| `ROUTE_IDS` | (all routes) | `mbta` mode only: comma-separated routes, such as `Red,Orange,1`, to match the collector's routes when comparing counts |
 
 The dashboard role needs only `dynamodb:Scan` on the `latest` table.
 

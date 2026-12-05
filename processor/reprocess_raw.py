@@ -41,10 +41,16 @@ def reprocess_raw_prefix(
     latest_table: Any,
     s3_client: Any,
     dry_run: bool = False,
+    history_ttl_days: int | None = None,
 ) -> dict[str, int]:
-    """Read archived raw JSON:API pages from S3 and replay idempotently to DynamoDB."""
+    """Read archived raw JSON:API pages from S3 and replay idempotently to DynamoDB.
+
+    An object that cannot be read or parsed is counted in files_failed and skipped,
+    so one bad page does not stop the replay.
+    """
     stats = {
         "files_scanned": 0,
+        "files_failed": 0,
         "records_seen": 0,
         "records_written": 0,
         "history_duplicates": 0,
@@ -57,10 +63,16 @@ def reprocess_raw_prefix(
             if not key.endswith(".json"):
                 continue
             stats["files_scanned"] += 1
-            response = s3_client.get_object(Bucket=bucket, Key=key)
-            collected_at = _resolve_collected_at(response, obj_meta)
-            doc = json.loads(response["Body"].read().decode("utf-8"))
-            for envelope in normalize(doc, collected_at):
+            try:
+                response = s3_client.get_object(Bucket=bucket, Key=key)
+                collected_at = _resolve_collected_at(response, obj_meta)
+                doc = json.loads(response["Body"].read().decode("utf-8"))
+                envelopes = list(normalize(doc, collected_at))
+            except Exception:
+                stats["files_failed"] += 1
+                log.exception("Skipped unreadable raw object %s", key)
+                continue
+            for envelope in envelopes:
                 stats["records_seen"] += 1
                 try:
                     normalized = validate_and_parse_envelope(envelope)
@@ -71,6 +83,7 @@ def reprocess_raw_prefix(
                         history_table,
                         latest_table,
                         normalized,
+                        history_ttl_days=history_ttl_days,
                     )
                     if outcome["history_inserted"]:
                         stats["records_written"] += 1
@@ -95,6 +108,12 @@ def main() -> None:
     parser.add_argument("--history-table", required=True)
     parser.add_argument("--latest-table", required=True)
     parser.add_argument("--region", default="ap-southeast-2")
+    parser.add_argument(
+        "--history-ttl-days",
+        type=int,
+        default=7,
+        help="days after collected_at before history items expire; 0 keeps them",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -108,6 +127,7 @@ def main() -> None:
         latest_table=dynamodb.Table(args.latest_table),
         s3_client=s3_client,
         dry_run=args.dry_run,
+        history_ttl_days=args.history_ttl_days or None,
     )
     print(json.dumps(summary, indent=2))
 

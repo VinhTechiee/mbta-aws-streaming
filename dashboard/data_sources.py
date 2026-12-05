@@ -79,6 +79,23 @@ def mbta_headers() -> dict[str, str]:
     return {"x-api-key": key} if key else {}
 
 
+def mbta_params() -> dict[str, str]:
+    """Query for direct MBTA mode. ROUTE_IDS (for example Red,Orange,1) matches the collector's routes."""
+    params = {"include": "route,trip,stop"}
+    routes = ",".join(r.strip() for r in os.getenv("ROUTE_IDS", "").split(",") if r.strip())
+    if routes:
+        params["filter[route]"] = routes
+    return params
+
+
+def table_name() -> str:
+    return os.getenv("DYNAMODB_TABLE", DEFAULT_TABLE)
+
+
+def region() -> str:
+    return os.getenv("AWS_REGION", DEFAULT_REGION)
+
+
 def parse_vehicles(
     vehicles: list[dict[str, Any]],
     included: dict[tuple[str, str], dict[str, Any]],
@@ -111,7 +128,7 @@ def from_mbta() -> list[dict[str, Any]]:
     import requests
 
     collected_at = now_iso()
-    resp = requests.get(MBTA_URL, params={"include": "route,trip,stop"}, headers=mbta_headers(), timeout=10)
+    resp = requests.get(MBTA_URL, params=mbta_params(), headers=mbta_headers(), timeout=10)
     resp.raise_for_status()
     body = resp.json()
     included = {(r["type"], r["id"]): r.get("attributes", {}) for r in body.get("included", [])}
@@ -123,8 +140,7 @@ def from_dynamodb() -> list[dict[str, Any]]:
     import boto3
     from boto3.dynamodb.conditions import Attr
 
-    region = os.getenv("AWS_REGION", DEFAULT_REGION)
-    table = boto3.resource("dynamodb", region_name=region).Table(os.getenv("DYNAMODB_TABLE", DEFAULT_TABLE))
+    table = boto3.resource("dynamodb", region_name=region()).Table(table_name())
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=FRESH_MINUTES)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     kwargs: dict[str, Any] = {"FilterExpression": Attr("effective_updated_at").gte(cutoff)}

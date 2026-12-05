@@ -120,7 +120,8 @@ class Engine:
         """km/h from the distance moved between two GPS reports of the same vehicle."""
         if prev is None:
             return
-        both = curr.join(prev[["latitude", "longitude", "updated_at"]], rsuffix="_prev", how="inner")
+        # add_suffix matches the old rsuffix result; rsuffix is deprecated in pandas 3.
+        both = curr.join(prev[["latitude", "longitude", "updated_at"]].add_suffix("_prev"), how="inner")
         dt = (both["updated_at"] - both["updated_at_prev"]).dt.total_seconds()
         moved = both[dt >= 5]
         if moved.empty:
