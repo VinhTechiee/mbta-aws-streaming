@@ -49,7 +49,7 @@ Stores one current row per vehicle. Older/out-of-order observations cannot overw
 
 ## Important implementation notes for Member 3
 
-- **DynamoDB `Decimal` numbers:** Numeric fields inside `payload` (`latitude`, `longitude`, `bearing`, `speed`, `direction_id`, `current_stop_sequence`) are stored without rounding and returned by `boto3` as `decimal.Decimal`. Convert `Decimal` to `float` or `int` before returning JSON from Flask/FastAPI.
+- **DynamoDB `Decimal` numbers:** Numeric fields inside `payload` (`latitude`, `longitude`, `bearing`, `speed`, `direction_id`, `current_stop_sequence`) are stored without rounding and returned by `boto3` as `decimal.Decimal`. Convert `Decimal` to `float` or `int` before charting them or serializing them to JSON.
 - **Sparse `RouteIndex`:** Vehicles whose `payload.route_id` is `null` do not have a top-level `route_id` attribute in `latest`, so they appear in base-table `Scan`/`GetItem` but are skipped by `RouteIndex`.
 - **Nullable payload fields:** Fields such as `speed`, `bearing`, `occupancy_status`, `stop_id`, `stop_name`, `trip_id`, `trip_headsign`, `carriages` may be `null` (or `[]` for `carriages`).
 - **IAM read permissions for the dashboard role:**

@@ -12,7 +12,7 @@ collector.zip
 response.json
 sample_data/*.live.json
 
-# Local AI tools
+# Local developer tool state
 .codex/
 
 # Dashboard secrets

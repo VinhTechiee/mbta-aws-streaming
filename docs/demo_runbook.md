@@ -8,8 +8,8 @@ This runbook covers the MBTA pipeline as it is deployed in AWS: how to check it,
 EventBridge Scheduler (every minute)
   └→ Collector Lambda ──→ S3 raw archive (each MBTA page, before streaming)
         └→ Kinesis stream (1 shard) ──→ Processor Lambda ──→ DynamoDB history (7-day TTL) + latest
+                                              │              └→ Streamlit dashboard (SOURCE=dynamodb)
                                               └→ SQS DLQ (records that failed 3 times)
-                                                                  └→ Streamlit dashboard (SOURCE=dynamodb)
 CloudWatch: collector and processor metrics + Lambda, Kinesis, SQS, DynamoDB metrics
   └→ 6 alarms ──→ SNS topic (email only after an owner subscribes and confirms)
 ```
