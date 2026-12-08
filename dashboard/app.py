@@ -6,10 +6,12 @@ A background feed (feed.py) keeps pulling vehicles into the real-time engine (re
 The page (page_live.py) only reads the engine's latest state, every SCREEN_SECONDS.
 """
 
+import pandas as pd
 import streamlit as st
 
-from data_sources import DEFAULT_REGION, DEFAULT_TABLE, FRESH_MINUTES, source_name
+from data_sources import FRESH_MINUTES, region, source_name, table_name
 from feed import LiveFeed
+from insights import feed_state
 from page_live import render_live
 from realtime import Engine
 from ui import CSS
@@ -30,25 +32,38 @@ feed = live_feed()
 
 st.title("🚇 MBTA Live Vehicles")
 if source_name() == "dynamodb":
-    st.caption(f"Source: DynamoDB `{DEFAULT_TABLE}` ({DEFAULT_REGION}) · vehicles seen in the last {FRESH_MINUTES} min")
+    st.caption(f"Source: DynamoDB `{table_name()}` ({region()}) · vehicles seen in the last {FRESH_MINUTES} min")
 else:
-    st.caption("Source: MBTA V3 API (direct) · set `SOURCE=dynamodb` to read the AWS pipeline")
+    st.caption("Source: MBTA V3 API (direct)")
+    st.warning(
+        "Direct MBTA mode does not read the AWS pipeline, so it is not evidence that the pipeline works. "
+        "Set `SOURCE=dynamodb` to show data that went through the collector, Kinesis, the processor and DynamoDB."
+    )
 
 
 @st.fragment(run_every=SCREEN_SECONDS)
 def live() -> None:
     view = feed.engine.view()
     status = feed.status()
+    if status["hidden"]:
+        st.caption(f"{status['hidden']} row(s) not shown: no usable vehicle id, position or capture time.")
     if view is None:
         if status["error"]:
             st.error(f"Could not load vehicles: {status['error']}")
+        elif status["age"] is not None:  # the source answered, with nothing to show
+            st.warning("No vehicles right now. Is the collector schedule enabled?")
         else:
             st.info("Connecting to the live feed…")
         return
-    if view["df"].empty:
-        st.warning("No vehicles right now. Is the collector schedule enabled?")
-        return
-    render_live(view, status, SCREEN_SECONDS)
+    now = pd.Timestamp.now(tz="UTC")
+    state = feed_state(view["captured_at"], now, status["connected"])
+    if state == "STALE":
+        minutes = (now - view["captured_at"]).total_seconds() / 60
+        st.warning(
+            f"Not live: this data was collected {minutes:.0f} min ago. Everything below describes that moment, "
+            "not now. Check that the collector schedule is enabled and the feed can reach its source."
+        )
+    render_live(view, {**status, "state": state}, SCREEN_SECONDS)
 
 
 live()

@@ -36,12 +36,15 @@ This reads the MBTA API directly, so it works without AWS. Use it for local demo
 
 ## Read from the AWS pipeline
 
-Point it at Member 2's latest-state table (needs AWS credentials with read access):
+Point it at Member 2's latest-state table (needs AWS credentials with read access). A profile signed in with `aws login`, such as `mbta-aws`, needs the `boto3[crt]` extra, which [requirements.txt](requirements.txt) installs:
 
 ```powershell
 $env:SOURCE = "dynamodb"
+$env:AWS_PROFILE = "mbta-aws"
 streamlit run dashboard/app.py
 ```
+
+Only `SOURCE=dynamodb` shows data that went through the AWS pipeline. Direct `mbta` mode shows a warning banner, because it bypasses AWS and is not evidence that the pipeline works.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -50,8 +53,21 @@ streamlit run dashboard/app.py
 | `AWS_REGION` | `ap-southeast-2` | Region of the table |
 | `FRESH_MINUTES` | `10` | Hide vehicles not updated within this many minutes |
 | `MBTA_API_KEY` | (none) | Optional MBTA key. Turns on the push stream in `mbta` mode |
+| `ROUTE_IDS` | (all routes) | `mbta` mode only: comma-separated routes, such as `Red,Orange,1`, to match the collector's routes when comparing counts |
 
 The dashboard role needs only `dynamodb:Scan` on the `latest` table.
+
+### When the data is not current
+
+| What you see | Meaning |
+| --- | --- |
+| Badge **LIVE** | The data was collected less than 3 minutes ago |
+| Badge **RECONNECTING** | The last refresh failed. The page keeps the recent data and shows the error |
+| Badge **STALE** and a warning | The newest data is more than 3 minutes old, for example because the collector schedule is off. The page then gives no verdict and no suggestions |
+| *No vehicles right now* | The source answered, with no vehicle that can be shown |
+| *N row(s) not shown* | Rows without a usable vehicle id, position or capture time |
+
+A value of the wrong type or outside its range, such as a latitude of 999, is treated as missing.
 
 ## Files
 
@@ -70,4 +86,4 @@ Tests:
 - [../tests/test_dashboard_realtime.py](../tests/test_dashboard_realtime.py) checks events, GPS speed, trails, and which vehicles count as held at a stop, on hand-made snapshots.
 - [../tests/test_dashboard_business.py](../tests/test_dashboard_business.py) checks excess wait, slow zones and target status.
 
-The last three need pandas, so they are skipped where it is not installed, such as in CI.
+The last three need pandas, so they are skipped where it is not installed. CI installs it.

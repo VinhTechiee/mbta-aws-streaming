@@ -90,8 +90,11 @@ def render_live(view: dict, status: dict, refresh: int) -> None:
     _scorecard(kpi, st_, view["stats"])
 
     st.subheader("4 · What should we do?")
-    st.caption("Built from the measures above, most urgent first.")
-    _action_cards(_actions(kpi, st_, sp, zones, held, df, period))
+    if status["state"] == "STALE":
+        st.caption("No suggestions while the data is old. Restore the feed first.")
+    else:
+        st.caption("Built from the measures above, most urgent first.")
+        _action_cards(_actions(kpi, st_, sp, zones, held, df, period))
 
     st.subheader("Dig deeper")
     st.caption("The detail behind the measures. Open a section when you need it.")
@@ -136,13 +139,18 @@ def _headline(kpi, st_, held, zones) -> tuple[str, str, bool]:
 
 def _hero(kpi, st_, held, zones, now, period, status, refresh) -> None:
     kicker, headline, ok = _headline(kpi, st_, held, zones)
+    state = status["state"]  # LIVE, RECONNECTING or STALE
     n_action = sum(st_[k] == "action" for k in B.SCORECARD)
-    feed = "" if status["connected"] else f' · <span style="color:#ff7070">feed reconnecting: {html.escape(str(status["error"]))}</span>'
+    verdict = f"{n_action} of {len(B.SCORECARD)} measures need action · "
+    if state == "STALE":  # old numbers say nothing about the network now
+        kicker, headline, ok, verdict = "NO CURRENT DATA", "How the network is running right now is unknown", False, ""
+    feed = f' · <span style="color:#ff7070">feed problem: {html.escape(str(status["error"]))}</span>' if status["error"] else ""
     st.markdown(
-        f'<div class="hero{" ok" if ok else ""}"><span class="live"><span class="dot"></span>LIVE</span>'
+        f'<div class="hero{" ok" if ok else ""}"><span class="live{"" if state == "LIVE" else " off"}">'
+        f'<span class="dot"></span>{state}</span>'
         f'<span class="k">{html.escape(kicker)}</span><h2>{html.escape(headline)}</h2>'
         f'<div class="s">{now.tz_convert(I.BOSTON):%H:%M} Boston time ({period}) · '
-        f"{n_action} of {len(B.SCORECARD)} measures need action · the page updates every {refresh} s{feed}</div></div>",
+        f"{verdict}the page updates every {refresh} s{feed}</div></div>",
         unsafe_allow_html=True,
     )
 
@@ -260,7 +268,7 @@ def _names(items: list[str], n: int = 3) -> str:
 def _actions(kpi, st_, sp, zones, held, df, period) -> list[dict]:
     acts = []
     if len(held) and st_["held"] in ("watch", "action"):
-        where = [f"{r.short} at {r.stop_name or 'a stop'} ({r.dwell_s / 60:.0f} min)" for r in held.head(3).itertuples()]
+        where = [f"{r.short} at {I.text(r.stop_name) or 'a stop'} ({r.dwell_s / 60:.0f} min)" for r in held.head(3).itertuples()]
         acts.append({
             "sev": st_["held"], "score": kpi["held"] * 10,
             "title": f"Find out what is holding {len(held)} vehicle{'s' if len(held) != 1 else ''} at stops",

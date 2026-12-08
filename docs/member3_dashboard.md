@@ -1,14 +1,14 @@
 # Member 3: dashboard and monitoring
 
-This page records what Member 3 built, how it connects to Member 1 and Member 2, and how to check it.
+This page describes the dashboard and monitoring built by Member 3: what they do, how they connect to the collector and processor, and how to check them.
 
 ## What was built
 
 | Part | Where | What it does |
 | --- | --- | --- |
 | Live dashboard | [dashboard/](../dashboard/) | One-page Streamlit dashboard with a dark theme. It shows what is happening on the network and what to do about it: a headline, live numbers, a map with a live event stream, a scorecard against targets, and ranked actions. A background feed brings in data every 2–4 s, and the screen redraws every 2 s. |
-| Cloud monitoring | [monitoring/](../monitoring/) | CloudFormation for one CloudWatch dashboard and three email alarms. |
-| Test | [tests/test_dashboard.py](../tests/test_dashboard.py) | Checks that a DynamoDB `latest` item becomes a correct dashboard row. |
+| Cloud monitoring | [monitoring/](../monitoring/) | CloudFormation for one CloudWatch dashboard, six alarms, and the SNS topic they notify. |
+| Tests | [tests/](../tests/), files `test_dashboard*.py` | Check row conversion, events, measures, and what the page shows when data is missing or old. |
 
 ```text
 MBTA API → M1 collector Lambda → Kinesis → M2 consumer Lambda → DynamoDB latest table → M3 dashboard
@@ -73,19 +73,12 @@ A background thread ([dashboard/feed.py](../dashboard/feed.py)) brings in a new 
 
 ### How fast the data arrives
 
-Streaming is the point of the project, so the delay was cut down step by step:
-
-| | Before | Now |
-| --- | --- | --- |
-| Who fetches data | The page, when someone viewed it | A background thread, always running |
-| New data every | 10–15 s | **4 s** polling, or **as it happens** with the MBTA push stream |
-| Screen redraw | 10–15 s | **2 s** |
-| Processing per snapshot | — | 15–35 ms (measured) |
+A background thread fetches data whether or not anyone is viewing. The screen redraws every 2 s, and processing takes 15–35 ms per snapshot (measured).
 
 - **Without an API key** the feed polls every 4 s: 15 calls a minute, under the anonymous limit of 20. Measured: one snapshot every 4.0 s.
 - **With `MBTA_API_KEY`** it opens the MBTA's server-sent-event stream, so the MBTA pushes each vehicle change as it happens. The stream requires a key; without one the MBTA returns HTTP 406. The stream code is tested with simulated events only, because no key was available.
 - **The limit is the MBTA itself:** each vehicle reports its GPS only every 10–30 s, so even with zero processing delay the median position is about 15 s old.
-- **The AWS path is slower:** in `dynamodb` mode the table only changes when M1's collector runs, once a minute. Making the AWS path truly streaming would mean M1 reading the MBTA push stream instead of polling every minute. That is a suggestion for the team.
+- **The AWS path is slower:** in `dynamodb` mode the table only changes when M1's collector runs, once a minute. Making the AWS path truly streaming would mean the collector reading the MBTA push stream instead of polling every minute.
 
 The page takes about 0.25 s to draw on each refresh, or 0.4 s with every Dig deeper section open.
 
@@ -97,10 +90,6 @@ There are two data sources, selected with the `SOURCE` variable:
 - `dynamodb` scans Member 2's `theclouders-mbta-m2-dev-latest` table in `ap-southeast-2`. This shows the real pipeline working end to end.
 
 Both sources produce the same rows, so the page code does not change between them.
-
-### What was cut to keep it to one page
-
-An earlier version had five views (Business impact, Live ops, Data story, Live view, How the data gets here). They were merged into the one page above. The pipeline walkthrough (How the data gets here) moved to the project report. These parts were dropped because they repeated something else or were hard to explain in a demo: the 3D density toggle, the event-type filter, the fastest-vehicles table, the busiest-routes-by-events chart, the analyst summary (TL;DR) and its separate trend charts (the trend lines in the number tiles replace them), and the next-sprint plan (now in [Next steps](#next-steps)).
 
 ### Choices that follow the Member 2 handover
 
@@ -114,40 +103,29 @@ These come from [member3_handover.md](member3_handover.md):
 
 ## Monitoring
 
+Every name starts with the stack name, `theclouders-mbta-m3-monitoring`.
+
 | Item | Watches | Fires when |
 | --- | --- | --- |
-| `mbta-collector-stopped` alarm | Kinesis `IncomingRecords` on `theclouders-mbta-dev-vehicles` | No records arrive for 5 minutes |
-| `mbta-collector-errors` alarm | Lambda `Errors` on `theclouders-mbta-dev-collector` | Any collector error in 5 minutes |
-| `mbta-processor-errors` alarm | Lambda `Errors` on `theclouders-mbta-m2-dev-consumer` | Any consumer error in 5 minutes |
-| `mbta-pipeline` dashboard | Kinesis records, Lambda invocations and errors, DynamoDB writes | (charts only) |
+| `…-collector-not-collecting` alarm | `TheCloudersMBTA/Collector` `CollectionSucceeded` on `theclouders-mbta-dev-collector` | No successful collection in 5 minutes (empty overnight pages still count as success) |
+| `…-collector-errors` alarm | Lambda `Errors` on `theclouders-mbta-dev-collector` | Any collector error in 5 minutes |
+| `…-processor-errors` alarm | Lambda `Errors` on `theclouders-mbta-m2-dev-consumer` | A whole processor batch failed in 5 minutes |
+| `…-processor-record-failures` alarm | `TheCloudersMBTA/Processor` `RecordsFailed` | Any record failed in 5 minutes |
+| `…-consumer-lag` alarm | Lambda `IteratorAge` (maximum) on the processor | The processor is more than 5 minutes behind |
+| `…-dlq-not-empty` alarm | SQS `ApproximateNumberOfMessagesVisible` on `theclouders-mbta-m2-dev-dlq` | A record used up its retries |
+| `…-pipeline` dashboard | Alarm status, collector runs, records at each stage, failures and DLQ, lag, DynamoDB writes, Scheduler | (charts only) |
 
-Alarms email the address given at deploy time, through the SNS topic `mbta-alerts`. Deploy steps are in [monitoring/README.md](../monitoring/README.md).
-
-## Changes from the first draft
-
-The first draft of this work assumed a data contract before Member 1 and Member 2 had merged. It was rebuilt on top of their merged code:
-
-| First draft assumed | Actual (merged in `main`) |
-| --- | --- |
-| Table `mbta-vehicles-latest`, Region `us-east-1` | `theclouders-mbta-m2-dev-latest`, `ap-southeast-2` |
-| Flat fields such as `route_type` and `updated_at` | Fields nested in `payload`; freshness in `effective_updated_at`; no `route_type` |
-| Stream `mbta-vehicles-stream`, Lambdas `mbta-collector` and `mbta-processor` | `theclouders-mbta-dev-vehicles`, `theclouders-mbta-dev-collector`, `theclouders-mbta-m2-dev-consumer` |
-
-Because there is no `route_type`, the "route type" filter became a route filter. The draft's own `docs/data-contract.md` was dropped, because [record_schema.md](record_schema.md) and [member3_handover.md](member3_handover.md) are now the source of truth.
+Alarms notify the SNS topic `…-alerts`. Email is optional: give `AlertEmail` at deploy time and confirm the subscription. Deploy steps are in [monitoring/README.md](../monitoring/README.md).
 
 ## How it was checked
 
-- All unit tests pass: `python -m unittest discover -s tests`, 68 tests including 13 new dashboard tests. The 11 tests that need pandas are skipped in CI, which does not install pandas.
-- `cfn-lint` passes on `monitoring/monitoring.yaml`.
-- CI's code checks (`ruff check` and `ruff format --check` on `tests/`) pass.
+- Unit tests cover the dashboard; they run with `python -m unittest discover -s tests` once the dashboard requirements are installed.
 - The page was rendered with Streamlit's test runner against the live MBTA API, with every Dig deeper section open, with no errors. On a test at 04:18 Boston time it showed 68 vehicles on 26 routes, with the newest position 4 s old.
-
-**Not yet checked:** `SOURCE=dynamodb` against the real AWS table, and deploying the monitoring stack. Both need the Member 1 and Member 2 stacks running in the shared account.
+- On 5 December 2026 the monitoring stack was deployed and the dashboard ran with `SOURCE=dynamodb` against the real table. See the [deployment record](demo_runbook.md#deployment-record).
+- On 8 December 2026 a test of the `…-collector-errors` alarm delivered an email to the subscribed address.
 
 ## Next steps
 
-1. When Member 1 and Member 2 have deployed and the collector has run once, run the dashboard with `SOURCE=dynamodb` and compare its vehicle count with `mbta` mode.
-2. Deploy the monitoring stack and confirm the SNS email subscription.
-3. Optional: host the dashboard online. The quickest way is Streamlit Community Cloud, which deploys `dashboard/app.py` from the GitHub repo. On AWS, use a small EC2 instance, or ECS behind an Application Load Balancer, with an IAM role that allows only `dynamodb:Scan` on the `latest` table. Avoid App Runner: community reports say it does not support WebSockets, which Streamlit needs.
-4. Optional: use the `history` table for time-of-day trends, such as rush hour against overnight, and the real gap in minutes between vehicles on each route.
-5. Optional: publish bunching and silent vehicles as CloudWatch custom metrics with alarms, so the team is alerted without opening the dashboard.
+1. Optional: host the dashboard online. The quickest way is Streamlit Community Cloud, which deploys `dashboard/app.py` from the GitHub repo. On AWS, use a small EC2 instance, or ECS behind an Application Load Balancer, with an IAM role that allows only `dynamodb:Scan` on the `latest` table. Avoid App Runner: community reports say it does not support WebSockets, which Streamlit needs.
+2. Optional: use the `history` table for time-of-day trends, such as rush hour against overnight, and the real gap in minutes between vehicles on each route.
+3. Optional: publish bunching and silent vehicles as CloudWatch custom metrics with alarms, so the team is alerted without opening the dashboard.

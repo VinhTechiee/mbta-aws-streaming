@@ -1,26 +1,27 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: TheClouders vehicle collector archives each MBTA response before streaming records in the approved Sydney project.
+Description: TheClouders vehicle collector archives each MBTA response before streaming records, in the approved MBTA account and namespace in Sydney.
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
   com.aws.cloudformation.Context:
     must:
-      - Pin the dedicated TheClouders account and verify it with STS before artifact uploads or deployment.
-      - Keep all collector resources scoped to the dedicated Sydney stack.
+      - Run scripts/verify_deployment_account.py with the mbta-aws profile before artifact uploads or deployment.
+      - The account is shared with ThinkAlpha. Derive every physical name from the stack name and keep IAM roles under /theclouders/mbta/.
     ref:
       - at: docs/runbook.md
         has: Deployment, failure handling, and replay
 Parameters:
   TheCloudersAccountId:
     Type: String
-    Description: Account allowlist for the dedicated TheClouders project.
-    AllowedValues: ['UNCONFIRMED']
-    ConstraintDescription: Use the confirmed TheClouders account pinned in this template.
+    Description: Approved MBTA account ID, shared with ThinkAlpha. The deployment guard checks it against its pinned fingerprint and STS. Not stored in Git.
+    AllowedPattern: '[0-9]{12}'
+    ConstraintDescription: Supply the 12-digit approved MBTA account ID that the deployment guard verified.
   ApiKeyParameter:
     Type: String
-    Default: /theclouders/mbta/api-key
-    AllowedPattern: '/theclouders/mbta/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*'
+    Description: SecureString path of the MBTA API key, for example /theclouders/mbta/api-key. Leave empty to use the anonymous MBTA quota.
+    Default: ''
+    AllowedPattern: '(/theclouders/mbta/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*)?'
   RouteIds:
     Type: String
     Default: Red,Orange,1
@@ -29,21 +30,18 @@ Parameters:
     Type: String
     Default: DISABLED
     AllowedValues: [ENABLED, DISABLED]
-Rules:
-  ConfirmProjectAccount:
-    Assertions:
-      - Assert: !Not [!Equals [!Ref TheCloudersAccountId, 'UNCONFIRMED']]
-        AssertDescription: The dedicated TheClouders account must be confirmed before deployment.
 Conditions:
   InTheCloudersProject: !And
     - !Equals [!Ref AWS::AccountId, !Ref TheCloudersAccountId]
     - !Equals [!Ref AWS::Region, ap-southeast-2]
     - !Equals [!Ref AWS::StackName, theclouders-mbta-dev]
+  HasApiKey: !Not [!Equals [!Ref ApiKeyParameter, '']]
 Resources:
   RawBucket:
     Type: AWS::S3::Bucket
     Condition: InTheCloudersProject
-    DeletionPolicy: Retain
+    # Keep the archive on stack deletion, but remove it if the first create fails.
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Metadata:
       com.aws.cloudformation.Context:
@@ -76,9 +74,9 @@ Resources:
             ExpiredObjectDeleteMarker: true
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
   RawBucketPolicy:
     Type: AWS::S3::BucketPolicy
     Condition: InTheCloudersProject
@@ -117,9 +115,9 @@ Resources:
         KeyId: alias/aws/kinesis
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
   CollectorLogs:
     Type: AWS::Logs::LogGroup
     Condition: InTheCloudersProject
@@ -131,9 +129,9 @@ Resources:
       RetentionInDays: 7
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
   CollectorRole:
     Type: AWS::IAM::Role
     Condition: InTheCloudersProject
@@ -146,9 +144,9 @@ Resources:
       RoleName: !Sub '${AWS::StackName}-collector-role'
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -166,9 +164,12 @@ Resources:
               - Effect: Allow
                 Action: kinesis:PutRecords
                 Resource: !GetAtt Stream.Arn
-              - Effect: Allow
-                Action: ssm:GetParameter
-                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameter}'
+              - !If
+                - HasApiKey
+                - Effect: Allow
+                  Action: ssm:GetParameter
+                  Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameter}'
+                - !Ref AWS::NoValue
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CollectorLogs}:log-stream:*'
@@ -196,8 +197,8 @@ Resources:
           STREAM_NAME: !Ref Stream
           ROUTE_IDS: !Ref RouteIds
       Tags:
-        Project: TheClouders
-        Workload: MBTA
+        Project: TheCloudersMBTA
+        Environment: dev
   CollectorEventInvokeConfig:
     Type: AWS::Lambda::EventInvokeConfig
     Condition: InTheCloudersProject
@@ -216,9 +217,9 @@ Resources:
       Name: !Sub '${AWS::StackName}-vehicles'
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
   SchedulerRole:
     Type: AWS::IAM::Role
     Condition: InTheCloudersProject
@@ -231,9 +232,9 @@ Resources:
       RoleName: !Sub '${AWS::StackName}-scheduler-role'
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:

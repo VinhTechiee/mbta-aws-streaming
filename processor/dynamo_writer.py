@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import Any
 
 from botocore.exceptions import ClientError
@@ -12,9 +13,15 @@ def _is_conditional_check_failed(exc: ClientError) -> bool:
     return code == "ConditionalCheckFailedException"
 
 
-def build_history_item(normalized: dict[str, Any]) -> dict[str, Any]:
-    """Build an item for the (vehicle_id, collected_at) snapshot history table."""
-    return {
+def build_history_item(
+    normalized: dict[str, Any], history_ttl_days: int | None = None
+) -> dict[str, Any]:
+    """Build an item for the (vehicle_id, collected_at) snapshot history table.
+
+    With history_ttl_days, the item carries expires_at, in epoch seconds, that many
+    days after collected_at. DynamoDB TTL deletes it some time after that.
+    """
+    item = {
         "vehicle_id": normalized["vehicle_id"],
         "collected_at": normalized["collected_at"],
         "partition_key": normalized["partition_key"],
@@ -23,6 +30,12 @@ def build_history_item(normalized: dict[str, Any]) -> dict[str, Any]:
         "effective_updated_at": normalized["effective_updated_at"],
         "payload": normalized["payload"],
     }
+    if history_ttl_days:
+        collected = datetime.fromisoformat(normalized["collected_at"])
+        item["expires_at"] = int(
+            (collected + timedelta(days=history_ttl_days)).timestamp()
+        )
+    return item
 
 
 def build_latest_item(normalized: dict[str, Any]) -> dict[str, Any]:
@@ -93,9 +106,13 @@ def write_vehicle_observation(
     history_table: Any,
     latest_table: Any,
     normalized: dict[str, Any],
+    *,
+    history_ttl_days: int | None = None,
 ) -> dict[str, bool]:
     """Persist both history and latest-state projections for a vehicle record."""
-    history_inserted = put_history_item(history_table, build_history_item(normalized))
+    history_inserted = put_history_item(
+        history_table, build_history_item(normalized, history_ttl_days)
+    )
     latest_updated = upsert_latest_item(latest_table, build_latest_item(normalized))
     return {
         "history_inserted": history_inserted,

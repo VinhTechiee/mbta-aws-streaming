@@ -16,6 +16,7 @@ Stores one immutable snapshot per `(vehicle_id, collected_at)` poll. Duplicate K
 | `source_updated_at` | `S` or `NULL` | Attribute | Original MBTA `attributes.updated_at` string or `null` |
 | `effective_updated_at` | `S` | Attribute | UTC `source_updated_at` (fallback `collected_at`), `YYYY-MM-DDTHH:MM:SS.ffffffZ` |
 | `payload` | `M` | Attribute | Full vehicle payload (`latitude`, `longitude`, `bearing`, `speed`, `current_status`, `route_id`, `route_name`, `trip_headsign`, `stop_name`, `carriages`, ...) |
+| `expires_at` | `N` | TTL attribute | Epoch seconds, `HistoryRetentionDays` (default 7) after `collected_at`. DynamoDB deletes the item some time after this, usually within a few days, so filter on `collected_at` rather than relying on exact expiry. Absent when retention is 0. |
 
 ### 2. Latest-state table: `theclouders-mbta-m2-dev-latest`
 Stores one current row per vehicle. Older/out-of-order observations cannot overwrite newer ones (ordered by UTC `effective_updated_at`, with `collected_at_sort` as tiebreaker).
@@ -48,7 +49,7 @@ Stores one current row per vehicle. Older/out-of-order observations cannot overw
 
 ## Important implementation notes for Member 3
 
-- **DynamoDB `Decimal` numbers:** Numeric fields inside `payload` (`latitude`, `longitude`, `bearing`, `speed`, `direction_id`, `current_stop_sequence`) are stored without rounding and returned by `boto3` as `decimal.Decimal`. Convert `Decimal` to `float` or `int` before returning JSON from Flask/FastAPI.
+- **DynamoDB `Decimal` numbers:** Numeric fields inside `payload` (`latitude`, `longitude`, `bearing`, `speed`, `direction_id`, `current_stop_sequence`) are stored without rounding and returned by `boto3` as `decimal.Decimal`. Convert `Decimal` to `float` or `int` before charting them or serializing them to JSON.
 - **Sparse `RouteIndex`:** Vehicles whose `payload.route_id` is `null` do not have a top-level `route_id` attribute in `latest`, so they appear in base-table `Scan`/`GetItem` but are skipped by `RouteIndex`.
 - **Nullable payload fields:** Fields such as `speed`, `bearing`, `occupancy_status`, `stop_id`, `stop_name`, `trip_id`, `trip_headsign`, `carriages` may be `null` (or `[]` for `carriages`).
 - **IAM read permissions for the dashboard role:**

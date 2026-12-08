@@ -25,11 +25,17 @@ Parameters:
     Default: 50
     MinValue: 1
     MaxValue: 10000
+  HistoryRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 0
+    MaxValue: 365
+    Description: Days after collected_at before DynamoDB TTL removes a history item. 0 keeps history.
 
 Resources:
   HistoryTable:
     Type: AWS::DynamoDB::Table
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       TableName: !Sub '${AWS::StackName}-history'
@@ -44,17 +50,20 @@ Resources:
           KeyType: HASH
         - AttributeName: collected_at
           KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
       SSESpecification:
         SSEEnabled: true
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
 
   LatestTable:
     Type: AWS::DynamoDB::Table
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       TableName: !Sub '${AWS::StackName}-latest'
@@ -82,9 +91,9 @@ Resources:
         SSEEnabled: true
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
 
   ProcessorDlq:
     Type: AWS::SQS::Queue
@@ -94,9 +103,9 @@ Resources:
       SqsManagedSseEnabled: true
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
 
   ProcessorLogs:
     Type: AWS::Logs::LogGroup
@@ -105,9 +114,9 @@ Resources:
       RetentionInDays: 7
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
 
   ConsumerRole:
     Type: AWS::IAM::Role
@@ -148,8 +157,6 @@ Resources:
               - Effect: Allow
                 Action:
                   - dynamodb:PutItem
-                  - dynamodb:UpdateItem
-                  - dynamodb:GetItem
                 Resource:
                   - !GetAtt HistoryTable.Arn
                   - !GetAtt LatestTable.Arn
@@ -164,9 +171,9 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ProcessorLogs}:log-stream:*'
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
 
   ProcessorFunction:
     Type: AWS::Lambda::Function
@@ -186,11 +193,12 @@ Resources:
         Variables:
           HISTORY_TABLE_NAME: !Ref HistoryTable
           LATEST_TABLE_NAME: !Ref LatestTable
+          HISTORY_TTL_DAYS: !Ref HistoryRetentionDays
       Tags:
         - Key: Project
-          Value: TheClouders
-        - Key: Workload
-          Value: MBTA
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
 
   KinesisEventSourceMapping:
     Type: AWS::Lambda::EventSourceMapping
@@ -226,5 +234,7 @@ Outputs:
     Value: !GetAtt ConsumerRole.Arn
   ProcessorDlqUrl:
     Value: !Ref ProcessorDlq
+  ProcessorDlqName:
+    Value: !GetAtt ProcessorDlq.QueueName
   ProcessorDlqArn:
     Value: !GetAtt ProcessorDlq.Arn

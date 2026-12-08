@@ -2,6 +2,7 @@ import unittest
 
 from cfnlint.decode import cfn_yaml
 
+from scripts import verify_deployment_account as guard
 from scripts.render_console_template import SOURCE, render
 
 
@@ -19,7 +20,7 @@ class InfrastructureTests(unittest.TestCase):
         self.assertEqual(sam_resources.keys(), console_resources.keys())
         self.assertEqual(self.sam["Outputs"], self.console["Outputs"])
         self.assertEqual(self.sam["Conditions"], self.console["Conditions"])
-        self.assertEqual(self.sam["Rules"], self.console["Rules"])
+        self.assertEqual(self.sam.get("Rules"), self.console.get("Rules"))
         for scope in ("Resources", "Outputs"):
             for item in self.console[scope].values():
                 self.assertEqual(item["Condition"], "InTheCloudersProject")
@@ -101,7 +102,7 @@ class InfrastructureTests(unittest.TestCase):
             tags = resources[logical_id]["Properties"]["Tags"]
             self.assertEqual(
                 {tag["Key"]: tag["Value"] for tag in tags},
-                {"Project": "TheClouders", "Workload": "MBTA"},
+                {"Project": "TheCloudersMBTA", "Environment": "dev"},
             )
 
     def test_collector_policy_and_scheduler_trust_are_scoped(self):
@@ -109,10 +110,29 @@ class InfrastructureTests(unittest.TestCase):
         policy = resources["CollectorRole"]["Properties"]["Policies"][0][
             "PolicyDocument"
         ]
+        conditional = [
+            statement["Fn::If"]
+            for statement in policy["Statement"]
+            if "Fn::If" in statement
+        ]
+        # Parameter Store access exists only when an API key path is configured.
+        self.assertEqual(len(conditional), 1)
+        condition, ssm_statement, absent = conditional[0]
+        self.assertEqual(condition, "HasApiKey")
+        self.assertEqual(absent, {"Ref": "AWS::NoValue"})
+        self.assertEqual(ssm_statement["Action"], "ssm:GetParameter")
+        self.assertEqual(
+            self.console["Conditions"]["HasApiKey"],
+            {"Fn::Not": [{"Fn::Equals": [{"Ref": "ApiKeyParameter"}, ""]}]},
+        )
+        statements = [
+            ssm_statement if "Fn::If" in statement else statement
+            for statement in policy["Statement"]
+        ]
         self.assertEqual(
             {
                 action
-                for statement in policy["Statement"]
+                for statement in statements
                 for action in (
                     [statement["Action"]]
                     if isinstance(statement["Action"], str)
@@ -160,3 +180,46 @@ class InfrastructureTests(unittest.TestCase):
             (tls["Effect"], tls["Condition"]),
             ("Deny", {"Bool": {"aws:SecureTransport": "false"}}),
         )
+
+
+class MonitoringTemplateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = SOURCE.parent / "monitoring" / "monitoring.yaml"
+        cls.template = cfn_yaml.loads(path.read_text(encoding="utf-8"))
+
+    def test_names_stay_in_the_stack_namespace_and_email_is_optional(self):
+        resources = self.template["Resources"]
+        self.assertEqual(list(guard.namespace_violations(resources)), [])
+        self.assertEqual(self.template["Parameters"]["AlertEmail"]["Default"], "")
+        self.assertEqual(resources["AlertSubscription"]["Condition"], "HasAlertEmail")
+        topic_tags = resources["AlertTopic"]["Properties"]["Tags"]
+        self.assertEqual(
+            {tag["Key"]: tag["Value"] for tag in topic_tags},
+            {"Project": "TheCloudersMBTA", "Environment": "dev"},
+        )
+
+    def test_alarms_watch_collection_failures_lag_and_dlq(self):
+        alarms = {
+            name: resource["Properties"]
+            for name, resource in self.template["Resources"].items()
+            if resource["Type"] == "AWS::CloudWatch::Alarm"
+        }
+        watched = {
+            (alarm["Namespace"], alarm["MetricName"]) for alarm in alarms.values()
+        }
+        self.assertEqual(
+            watched,
+            {
+                ("TheCloudersMBTA/Collector", "CollectionSucceeded"),
+                ("AWS/Lambda", "Errors"),
+                ("TheCloudersMBTA/Processor", "RecordsFailed"),
+                ("AWS/Lambda", "IteratorAge"),
+                ("AWS/SQS", "ApproximateNumberOfMessagesVisible"),
+            },
+        )
+        stopped = alarms["CollectorNotCollectingAlarm"]
+        self.assertEqual(stopped["TreatMissingData"], "breaching")
+        self.assertEqual(stopped["ComparisonOperator"], "LessThanThreshold")
+        for alarm in alarms.values():
+            self.assertEqual(alarm["AlarmActions"], [{"Ref": "AlertTopic"}])

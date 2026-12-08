@@ -30,6 +30,7 @@ MAX_PAGES = 20
 BATCH_SIZE = 40
 RETRYABLE_HTTP = {429, 500, 502, 503, 504}
 RETRYABLE_RECORD_ERRORS = {"ProvisionedThroughputExceededException", "InternalFailure"}
+METRIC_NAMESPACE = "TheCloudersMBTA/Collector"
 
 log = logging.getLogger(__name__)
 log.setLevel(logging.INFO)
@@ -45,6 +46,46 @@ def utc():
 
 def emit(event, **fields):
     log.info(json.dumps({"event": event, **fields}))
+
+
+def emit_metrics(**counts):
+    """Write one CloudWatch Embedded Metric Format line to stdout.
+
+    Lambda forwards stdout to CloudWatch Logs unchanged, and CloudWatch extracts
+    the counts as metrics without any API call or IAM permission.
+    """
+    print(
+        json.dumps(
+            {
+                "_aws": {
+                    "Timestamp": int(time.time() * 1000),
+                    "CloudWatchMetrics": [
+                        {
+                            "Namespace": METRIC_NAMESPACE,
+                            "Dimensions": [["FunctionName"]],
+                            "Metrics": [
+                                {"Name": name, "Unit": "Count"} for name in counts
+                            ],
+                        }
+                    ],
+                },
+                "FunctionName": os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "local"),
+                **counts,
+            },
+            separators=(",", ":"),
+        ),
+        flush=True,
+    )
+
+
+def emit_outcome(succeeded, published=0, empty=False):
+    # A successful poll can legitimately publish nothing, for example overnight
+    # when no vehicles are in service. Alarms watch CollectionSucceeded instead.
+    emit_metrics(
+        CollectionSucceeded=int(succeeded),
+        EmptyCollection=int(empty),
+        RecordsPublished=published,
+    )
 
 
 def require_time(context, operation, budget_ms):
@@ -165,7 +206,8 @@ def request_vehicle_page(url, key, key_forms):
 
 
 def fetch(url, key, context=None):
-    key_forms = key_encodings(key)
+    # Without a key the collector uses MBTA's anonymous quota.
+    key_forms = key_encodings(key) if key is not None else set()
     url = safe_url(url)
     reserve_ms = HTTP_ATTEMPT_MS + AWS_CALL_MS
     for attempt in range(1, 4):
@@ -312,8 +354,11 @@ def failed_entries(result, entries):
     return pending
 
 
-def publish(client, stream, records, context=None, *, sleep=None):
+def publish(client, stream, records, context=None, *, sleep=None, progress=None):
+    """Write all records. progress["acknowledged"] counts those Kinesis confirmed,
+    so a caller can report them even when a later write fails."""
     sleep = time.sleep if sleep is None else sleep
+    progress = {"acknowledged": 0} if progress is None else progress
     entries = []
     for record in records:
         try:
@@ -333,7 +378,9 @@ def publish(client, stream, records, context=None, *, sleep=None):
         for attempt in range(1, 5):
             require_time(context, "Kinesis write", KINESIS_CALL_MS)
             result = client.put_records(StreamName=stream, Records=pending)
+            sent = len(pending)
             pending = failed_entries(result, pending)
+            progress["acknowledged"] += sent - len(pending)
             if not pending:
                 break
             emit(
@@ -367,6 +414,7 @@ def collect(s3, kinesis, bucket, stream, key, routes, context=None, fetcher=fetc
     link = url
     while link is not None:
         stage, raw_key = "pagination", None
+        progress = {"acknowledged": 0}
         try:
             url = safe_url(link, url, scope)
             if url in seen or pages >= MAX_PAGES:
@@ -399,7 +447,7 @@ def collect(s3, kinesis, bucket, stream, key, routes, context=None, fetcher=fetc
             doc = json.loads(body)
             records = list(normalize(doc, collected))
             stage = "publish"
-            published = publish(kinesis, stream, records, context)
+            published = publish(kinesis, stream, records, context, progress=progress)
             emit(
                 "page_complete",
                 run_id=run_id,
@@ -415,6 +463,8 @@ def collect(s3, kinesis, bucket, stream, key, routes, context=None, fetcher=fetc
             reason = (
                 str(error) if isinstance(error, CollectionError) else "Operation failed"
             )
+            # Completed pages are already in count; only a failing page adds to it.
+            partial = progress["acknowledged"] if stage == "publish" else 0
             emit(
                 "collection_failed",
                 stage=stage,
@@ -423,15 +473,19 @@ def collect(s3, kinesis, bucket, stream, key, routes, context=None, fetcher=fetc
                 key=raw_key,
                 pages_completed=pages,
                 records_on_completed_pages=count,
+                records_acknowledged_on_failed_page=partial,
             )
+            emit_outcome(False, count + partial)
             raise CollectionError(f"Collector {stage}: {reason}") from None
     emit(
         "collection_complete",
         dataset="vehicle",
         pages=pages,
         published=count,
+        empty=count == 0,
         run_id=run_id,
     )
+    emit_outcome(True, count, empty=count == 0)
     return {"pages": pages, "published": count}
 
 
@@ -460,14 +514,19 @@ def lambda_handler(event, context):
             raise CollectionError(
                 "ROUTE_IDS must contain nonempty route IDs without whitespace"
             )
+        # An empty parameter name selects MBTA's anonymous quota (20 requests/min).
         parameter = os.environ["API_KEY_PARAMETER"]
         ssm, s3, kinesis = (aws_client(service) for service in ("ssm", "s3", "kinesis"))
-        stage = "ssm"
-        require_time(context, "SSM parameter read", AWS_CALL_MS)
-        result = ssm.get_parameter(Name=parameter, WithDecryption=True)["Parameter"]
-        if result["Type"] != "SecureString":
-            raise CollectionError("API key parameter must be a SecureString")
-        key = result["Value"]
+        key = None
+        if parameter:
+            stage = "ssm"
+            require_time(context, "SSM parameter read", AWS_CALL_MS)
+            result = ssm.get_parameter(Name=parameter, WithDecryption=True)["Parameter"]
+            if result["Type"] != "SecureString":
+                raise CollectionError("API key parameter must be a SecureString")
+            key = result["Value"]
+        else:
+            emit("api_key_not_configured", quota="anonymous")
     except Exception as error:
         reason = (
             str(error) if isinstance(error, CollectionError) else "Operation failed"
@@ -478,5 +537,6 @@ def lambda_handler(event, context):
             reason=reason,
             run_id=getattr(context, "aws_request_id", None),
         )
+        emit_outcome(False)
         raise CollectionError(f"Collector {stage}: {reason}") from None
     return collect(s3, kinesis, bucket, stream, key, routes, context)

@@ -27,6 +27,8 @@ CSS = """
 .dot{width:9px;height:9px;border-radius:50%;background:#ff4d4d;animation:pulse 1.6s infinite}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(255,77,77,.75)}70%{box-shadow:0 0 0 11px rgba(255,77,77,0)}
   100%{box-shadow:0 0 0 0 rgba(255,77,77,0)}}
+.live.off{background:rgba(255,193,7,.16);color:#ffc857}
+.live.off .dot{background:#ffc857;animation:none}
 .act{border:1px solid rgba(255,255,255,.12);border-left:6px solid var(--c);border-radius:12px;padding:14px 16px;
   background:rgba(255,255,255,.035);height:100%}
 .act .n{font-size:2.1rem;font-weight:800;color:var(--c);line-height:1}

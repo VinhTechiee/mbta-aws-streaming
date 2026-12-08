@@ -1,48 +1,78 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: MBTA AWS Streaming - simple CloudWatch monitoring (dashboard + 3 email alarms).
+Description: >
+  TheClouders MBTA monitoring (theclouders-mbta-m3-monitoring) in Sydney:
+  a CloudWatch dashboard and six alarms for the collector and processor stacks,
+  with optional email alerts through SNS. Every name derives from the stack name.
 
 Parameters:
   AlertEmail:
     Type: String
-    Description: Email that receives alarm notifications.
-  KinesisStreamName:
-    Type: String
-    Default: theclouders-mbta-dev-vehicles
+    Default: ""
+    AllowedPattern: '([^@\s]+@[^@\s]+\.[^@\s]+)?'
+    Description: Optional email for alarm notifications. Leave empty to see alarms only in the console.
   CollectorFunctionName:
     Type: String
     Default: theclouders-mbta-dev-collector
+  KinesisStreamName:
+    Type: String
+    Default: theclouders-mbta-dev-vehicles
+  ScheduleGroupName:
+    Type: String
+    Default: theclouders-mbta-dev-vehicles
   ProcessorFunctionName:
     Type: String
     Default: theclouders-mbta-m2-dev-consumer
-  VehiclesTableName:
+  HistoryTableName:
+    Type: String
+    Default: theclouders-mbta-m2-dev-history
+  LatestTableName:
     Type: String
     Default: theclouders-mbta-m2-dev-latest
+  ProcessorDlqName:
+    Type: String
+    Default: theclouders-mbta-m2-dev-dlq
+  MaxConsumerLagSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    Description: Alarm when the processor falls this far behind the stream.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
 
 Resources:
-  # Email alerts
   AlertTopic:
     Type: AWS::SNS::Topic
     Properties:
-      TopicName: mbta-alerts
+      TopicName: !Sub "${AWS::StackName}-alerts"
+      Tags:
+        - Key: Project
+          Value: TheCloudersMBTA
+        - Key: Environment
+          Value: dev
 
+  # Email needs the owner to click "Confirm subscription" before alerts arrive.
   AlertSubscription:
     Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
     Properties:
       TopicArn: !Ref AlertTopic
       Protocol: email
       Endpoint: !Ref AlertEmail
 
-  # Alarm 1: no data reaching Kinesis for 5 minutes -> collector is down
-  CollectorStoppedAlarm:
+  # The collector reports CollectionSucceeded=1 after every successful run,
+  # including empty overnight pages. No success in 5 minutes means collection
+  # stopped: schedule disabled, invoke failures, MBTA errors, or Kinesis errors.
+  CollectorNotCollectingAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: mbta-collector-stopped
-      AlarmDescription: No records reached Kinesis for 5 minutes.
-      Namespace: AWS/Kinesis
-      MetricName: IncomingRecords
+      AlarmName: !Sub "${AWS::StackName}-collector-not-collecting"
+      AlarmDescription: No successful MBTA collection in 5 minutes. Expected while the schedule is DISABLED.
+      Namespace: TheCloudersMBTA/Collector
+      MetricName: CollectionSucceeded
       Dimensions:
-        - Name: StreamName
-          Value: !Ref KinesisStreamName
+        - Name: FunctionName
+          Value: !Ref CollectorFunctionName
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1
@@ -50,13 +80,13 @@ Resources:
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
       AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
 
-  # Alarm 2: collector Lambda errors
   CollectorErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: mbta-collector-errors
-      AlarmDescription: Collector Lambda had errors in the last 5 minutes.
+      AlarmName: !Sub "${AWS::StackName}-collector-errors"
+      AlarmDescription: The collector Lambda failed at least once in 5 minutes.
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions:
@@ -70,12 +100,11 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertTopic]
 
-  # Alarm 3: processor Lambda errors
   ProcessorErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: mbta-processor-errors
-      AlarmDescription: Processor Lambda had errors in the last 5 minutes.
+      AlarmName: !Sub "${AWS::StackName}-processor-errors"
+      AlarmDescription: The processor Lambda failed a whole batch at least once in 5 minutes.
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions:
@@ -89,33 +118,120 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertTopic]
 
-  # One CloudWatch dashboard with 4 charts
+  # Partial batch failures do not count as Lambda errors, so count them directly.
+  ProcessorRecordFailuresAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-processor-record-failures"
+      AlarmDescription: The processor reported at least one failed Kinesis record in 5 minutes.
+      Namespace: TheCloudersMBTA/Processor
+      MetricName: RecordsFailed
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessorFunctionName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  ConsumerLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-consumer-lag"
+      AlarmDescription: The processor is behind the Kinesis stream by more than MaxConsumerLagSeconds.
+      Namespace: AWS/Lambda
+      MetricName: IteratorAge
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessorFunctionName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Sub "${MaxConsumerLagSeconds}000"
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  DlqNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-dlq-not-empty"
+      AlarmDescription: Kinesis records exhausted their retries; their failure details are in the processor DLQ.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !Ref ProcessorDlqName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
   PipelineDashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:
-      DashboardName: mbta-pipeline
+      DashboardName: !Sub "${AWS::StackName}-pipeline"
       DashboardBody: !Sub |
         {
           "widgets": [
-            { "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
-              "properties": { "title": "Kinesis incoming records", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
-                "metrics": [[ "AWS/Kinesis", "IncomingRecords", "StreamName", "${KinesisStreamName}" ]] } },
-            { "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
-              "properties": { "title": "Lambda invocations", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+            { "type": "alarm", "x": 0, "y": 0, "width": 24, "height": 3,
+              "properties": { "title": "Pipeline alarms", "alarms": [
+                "${CollectorNotCollectingAlarm.Arn}", "${CollectorErrorsAlarm.Arn}",
+                "${ProcessorErrorsAlarm.Arn}", "${ProcessorRecordFailuresAlarm.Arn}",
+                "${ConsumerLagAlarm.Arn}", "${DlqNotEmptyAlarm.Arn}" ] } },
+            { "type": "metric", "x": 0, "y": 3, "width": 12, "height": 6,
+              "properties": { "title": "Collector runs (per 5 min)", "region": "${AWS::Region}", "stat": "Sum", "period": 300, "view": "timeSeries",
                 "metrics": [
-                  [ "AWS/Lambda", "Invocations", "FunctionName", "${CollectorFunctionName}" ],
-                  [ "AWS/Lambda", "Invocations", "FunctionName", "${ProcessorFunctionName}" ] ] } },
-            { "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
-              "properties": { "title": "Lambda errors", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+                  [ "TheCloudersMBTA/Collector", "CollectionSucceeded", "FunctionName", "${CollectorFunctionName}" ],
+                  [ "TheCloudersMBTA/Collector", "EmptyCollection", "FunctionName", "${CollectorFunctionName}" ],
+                  [ "AWS/Lambda", "Errors", "FunctionName", "${CollectorFunctionName}", { "label": "Collector errors" } ] ] } },
+            { "type": "metric", "x": 12, "y": 3, "width": 12, "height": 6,
+              "properties": { "title": "Records: published, in Kinesis, stored", "region": "${AWS::Region}", "stat": "Sum", "period": 300, "view": "timeSeries",
                 "metrics": [
-                  [ "AWS/Lambda", "Errors", "FunctionName", "${CollectorFunctionName}" ],
-                  [ "AWS/Lambda", "Errors", "FunctionName", "${ProcessorFunctionName}" ] ] } },
-            { "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
-              "properties": { "title": "DynamoDB writes", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
-                "metrics": [[ "AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${VehiclesTableName}" ]] } }
+                  [ "TheCloudersMBTA/Collector", "RecordsPublished", "FunctionName", "${CollectorFunctionName}" ],
+                  [ "AWS/Kinesis", "IncomingRecords", "StreamName", "${KinesisStreamName}" ],
+                  [ "TheCloudersMBTA/Processor", "RecordsReceived", "FunctionName", "${ProcessorFunctionName}" ],
+                  [ "TheCloudersMBTA/Processor", "HistoryInserted", "FunctionName", "${ProcessorFunctionName}" ],
+                  [ "TheCloudersMBTA/Processor", "LatestUpdated", "FunctionName", "${ProcessorFunctionName}" ] ] } },
+            { "type": "metric", "x": 0, "y": 9, "width": 12, "height": 6,
+              "properties": { "title": "Processor failures and DLQ", "region": "${AWS::Region}", "period": 300, "view": "timeSeries",
+                "metrics": [
+                  [ "TheCloudersMBTA/Processor", "RecordsInvalid", "FunctionName", "${ProcessorFunctionName}", { "stat": "Sum" } ],
+                  [ "TheCloudersMBTA/Processor", "RecordsFailed", "FunctionName", "${ProcessorFunctionName}", { "stat": "Sum" } ],
+                  [ "AWS/Lambda", "Errors", "FunctionName", "${ProcessorFunctionName}", { "stat": "Sum", "label": "Processor errors" } ],
+                  [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${ProcessorDlqName}", { "stat": "Maximum" } ] ] } },
+            { "type": "metric", "x": 12, "y": 9, "width": 12, "height": 6,
+              "properties": { "title": "Consumer lag (IteratorAge, ms)", "region": "${AWS::Region}", "stat": "Maximum", "period": 60, "view": "timeSeries",
+                "metrics": [[ "AWS/Lambda", "IteratorAge", "FunctionName", "${ProcessorFunctionName}" ]] } },
+            { "type": "metric", "x": 0, "y": 15, "width": 12, "height": 6,
+              "properties": { "title": "DynamoDB write units", "region": "${AWS::Region}", "stat": "Sum", "period": 300, "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${HistoryTableName}" ],
+                  [ "AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${LatestTableName}" ] ] } },
+            { "type": "metric", "x": 12, "y": 15, "width": 12, "height": 6,
+              "properties": { "title": "Scheduler invocations", "region": "${AWS::Region}", "stat": "Sum", "period": 300, "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/Scheduler", "InvocationAttemptCount", "ScheduleGroup", "${ScheduleGroupName}" ],
+                  [ "AWS/Scheduler", "TargetErrorCount", "ScheduleGroup", "${ScheduleGroupName}" ] ] } }
           ]
         }
 
 Outputs:
+  DashboardName:
+    Value: !Ref PipelineDashboard
   DashboardUrl:
-    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/mbta-pipeline
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${PipelineDashboard}"
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  CollectorNotCollectingAlarmName:
+    Value: !Ref CollectorNotCollectingAlarm
+  DlqNotEmptyAlarmName:
+    Value: !Ref DlqNotEmptyAlarm
+  ProcessorRecordFailuresAlarmName:
+    Value: !Ref ProcessorRecordFailuresAlarm

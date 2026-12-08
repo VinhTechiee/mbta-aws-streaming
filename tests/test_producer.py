@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import unittest
+from contextlib import redirect_stdout
 from copy import deepcopy
 from datetime import UTC, datetime
 from email.message import Message
@@ -521,6 +522,45 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(self.s3.put_object.call_args.kwargs["Body"], body)
             self.kinesis.put_records.assert_not_called()
 
+    def metric_lines(self, run):
+        output = io.StringIO()
+        with (
+            redirect_stdout(output),
+            self.assertLogs(handler.log, level="INFO") as logs,
+        ):
+            try:
+                run()
+            except handler.CollectionError:
+                pass
+        return [json.loads(line) for line in output.getvalue().splitlines()], logs
+
+    def test_metrics_separate_empty_success_from_failure(self):
+        with patch.dict(
+            handler.os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "collector-fn"}
+        ):
+            empty, logs = self.metric_lines(
+                lambda: self.collect(Mock(return_value=b'{"data": []}'))
+            )
+            full, _ = self.metric_lines(lambda: self.collect())
+            self.s3.put_object.side_effect = RuntimeError(SECRET)
+            failed, _ = self.metric_lines(lambda: self.collect())
+        [empty], [full], [failed] = empty, full, failed
+        definition = empty["_aws"]["CloudWatchMetrics"][0]
+        self.assertEqual(definition["Namespace"], "TheCloudersMBTA/Collector")
+        self.assertEqual(definition["Dimensions"], [["FunctionName"]])
+        self.assertEqual(
+            {metric["Name"] for metric in definition["Metrics"]},
+            {"CollectionSucceeded", "EmptyCollection", "RecordsPublished"},
+        )
+        counts = ("CollectionSucceeded", "EmptyCollection", "RecordsPublished")
+        self.assertEqual([empty[name] for name in counts], [1, 1, 0])
+        self.assertEqual([full[name] for name in counts], [1, 0, 1])
+        self.assertEqual([failed[name] for name in counts], [0, 0, 0])
+        self.assertEqual(empty["FunctionName"], "collector-fn")
+        self.assertNotIn(SECRET, json.dumps(failed))
+        completion = [line for line in logs.output if "collection_complete" in line]
+        self.assertIn('"empty": true', completion[0])
+
     def test_empty_page_is_archived_without_kinesis_call(self):
         self.assertEqual(
             self.collect(Mock(return_value=b'{"data": []}')),
@@ -609,6 +649,88 @@ class CollectionTests(unittest.TestCase):
         self.kinesis.put_records.assert_called_once()
         fetcher.assert_called_once()
         self.assertNotIn(SECRET, "\n".join(logs.output) + str(caught.exception))
+
+
+class PartialProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.s3, self.kinesis = Mock(), Mock()
+
+    def failed_run(self, fetcher, context=None):
+        """Return the failure log line and the metric line of a failing collection."""
+        output = io.StringIO()
+        with (
+            redirect_stdout(output),
+            self.assertLogs(handler.log, level="INFO") as logs,
+            patch.object(handler.time, "sleep"),
+            self.assertRaises(handler.CollectionError),
+        ):
+            handler.collect(
+                self.s3,
+                self.kinesis,
+                "bucket",
+                "stream",
+                SECRET,
+                "Red",
+                context,
+                fetcher,
+            )
+        [metrics] = [json.loads(line) for line in output.getvalue().splitlines()]
+        return json.loads(logs.output[-1].split(":", 2)[2]), metrics
+
+    def page(self, vehicles, next_link=None):
+        data = [{**DOC["data"][0], "id": f"v{n}"} for n in range(vehicles)]
+        return json.dumps({**DOC, "data": data, "links": {"next": next_link}}).encode()
+
+    def test_records_acknowledged_before_a_failure_are_counted(self):
+        full_batch = kinesis_result(*[ACK] * handler.BATCH_SIZE)
+        cases = {
+            "second batch times out": (
+                41,
+                [full_batch, TimeoutError(SECRET)],
+                handler.BATCH_SIZE,
+            ),
+            "one record is always throttled": (
+                3,
+                [kinesis_result(ACK, THROTTLED, ACK)] + [kinesis_result(THROTTLED)] * 3,
+                2,
+            ),
+        }
+        for name, (vehicles, outcomes, acknowledged) in cases.items():
+            with self.subTest(name):
+                self.kinesis.put_records.side_effect = outcomes
+                failure, metrics = self.failed_run(
+                    Mock(return_value=self.page(vehicles))
+                )
+                self.assertEqual(failure["stage"], "publish")
+                self.assertEqual(failure["records_on_completed_pages"], 0)
+                self.assertEqual(
+                    failure["records_acknowledged_on_failed_page"], acknowledged
+                )
+                self.assertEqual(metrics["CollectionSucceeded"], 0)
+                self.assertEqual(metrics["RecordsPublished"], acknowledged)
+
+    def test_running_out_of_time_between_pages_fails_visibly(self):
+        remaining = [55_000]
+        offsets = iter(range(100, 2_000, 100))
+
+        def slow_request(*_args):
+            remaining[0] -= 10_000
+            return self.page(1, f"/vehicles?page%5Boffset%5D={next(offsets)}"), {}
+
+        context = Mock(
+            aws_request_id="request-id",
+            get_remaining_time_in_millis=lambda: remaining[0],
+        )
+        self.kinesis.put_records.return_value = kinesis_result(ACK)
+        with patch.object(handler, "request_vehicle_page", slow_request):
+            failure, metrics = self.failed_run(handler.fetch, context)
+        self.assertEqual(
+            failure["reason"], "Insufficient Lambda time for MBTA request and archive"
+        )
+        self.assertEqual(failure["pages_completed"], 3)
+        self.assertEqual(self.s3.put_object.call_count, 3)
+        self.assertEqual(metrics["CollectionSucceeded"], 0)
+        self.assertEqual(metrics["RecordsPublished"], 3)
 
 
 class LambdaTests(unittest.TestCase):
@@ -710,6 +832,23 @@ class LambdaTests(unittest.TestCase):
             ):
                 handler.lambda_handler({}, self.context)
         run.assert_not_called()
+
+    def test_empty_parameter_uses_anonymous_quota_without_ssm(self):
+        self.clients["kinesis"].put_records.return_value = kinesis_result(ACK)
+        with (
+            patch.dict(handler.os.environ, {"API_KEY_PARAMETER": ""}),
+            patch.object(
+                handler.OPENER, "open", return_value=http_response(RAW)
+            ) as send,
+            patch.object(handler, "utc", return_value=STAMP),
+            self.assertLogs(handler.log, level="INFO") as logs,
+        ):
+            self.assertEqual(
+                handler.lambda_handler({}, self.context), {"published": 1, "pages": 1}
+            )
+        self.clients["ssm"].get_parameter.assert_not_called()
+        self.assertIsNone(send.call_args.args[0].get_header("X-api-key"))
+        self.assertIn('"event": "api_key_not_configured"', "\n".join(logs.output))
 
     def test_ssm_error_is_redacted_and_empty_route_config_fails_before_aws(self):
         self.clients["ssm"].get_parameter.side_effect = RuntimeError(SECRET)

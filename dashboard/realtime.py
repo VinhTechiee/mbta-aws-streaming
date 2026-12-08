@@ -44,7 +44,7 @@ LEGEND = ["Red", "Orange", "Blue", "Green", "Commuter rail", "Bus", "Ferry"]
 
 
 def line_key(route_id: str | None) -> str:
-    r = route_id or ""
+    r = I.text(route_id) or ""
     for prefix in ("Red", "Mattapan", "Orange", "Blue", "Green"):
         if r.startswith(prefix):
             return prefix
@@ -57,7 +57,7 @@ def line_color(route_id: str | None) -> list[int]:
 
 
 def _name(row) -> str:
-    return str(row["label"] or row["vehicle_id"])
+    return I.text(row["label"]) or str(row["vehicle_id"])
 
 
 @dataclass
@@ -75,8 +75,10 @@ class Engine:
     def ingest(self, raw: pd.DataFrame) -> bool:
         """Process one snapshot. Returns False if it was already processed."""
         stamp = raw["collected_at"].max()
+        # Compare every row, not only the newest time: vehicles can drop out while it stays the same.
+        seen = frozenset(zip(raw["vehicle_id"], raw["collected_at"]))
         with self.lock:
-            if self.snapshots and self.snapshots[-1]["stamp"] == stamp:
+            if self.snapshots and self.snapshots[-1]["seen"] == seen:
                 return False
             t0 = time.perf_counter()
             curr = I.prepare(raw).drop_duplicates("vehicle_id").set_index("vehicle_id", drop=False)
@@ -113,14 +115,23 @@ class Engine:
                 **{f"kpi_{k}": v for k, v in kpis.items()},
             })
             del self.stats[:-1800]
-            self.snapshots.append({"stamp": stamp, "df": curr, "pairs": pairs})
+            self.snapshots.append({"stamp": stamp, "seen": seen, "df": curr, "pairs": pairs})
             return True
+
+    def reset(self) -> None:
+        """Forget the current vehicles: the source answered and has none to show."""
+        with self.lock:
+            self.snapshots.clear()
+            self.speeds.clear()
+            self.arrivals.clear()
+            self.first_stamp = None
 
     def _estimate_speeds(self, prev: pd.DataFrame | None, curr: pd.DataFrame) -> None:
         """km/h from the distance moved between two GPS reports of the same vehicle."""
         if prev is None:
             return
-        both = curr.join(prev[["latitude", "longitude", "updated_at"]], rsuffix="_prev", how="inner")
+        # add_suffix matches the old rsuffix result; rsuffix is deprecated in pandas 3.
+        both = curr.join(prev[["latitude", "longitude", "updated_at"]].add_suffix("_prev"), how="inner")
         dt = (both["updated_at"] - both["updated_at_prev"]).dt.total_seconds()
         moved = both[dt >= 5]
         if moved.empty:
@@ -180,10 +191,10 @@ class Engine:
         p, c = prev.loc[both], curr.loc[both]
         for vid in both[(p["current_status"] != "STOPPED_AT").values & (c["current_status"] == "STOPPED_AT").values]:
             r = c.loc[vid]
-            add("arrived", r, f"{_name(r)} ({r['short']}) arrived at {r['stop_name'] or 'a stop'}")
+            add("arrived", r, f"{_name(r)} ({r['short']}) arrived at {I.text(r['stop_name']) or 'a stop'}")
         for vid in both[(p["current_status"] == "STOPPED_AT").values & (c["current_status"] != "STOPPED_AT").values]:
             r, was = c.loc[vid], p.loc[vid]
-            add("departed", r, f"{_name(r)} ({r['short']}) departed {was['stop_name'] or 'its stop'}")
+            add("departed", r, f"{_name(r)} ({r['short']}) departed {I.text(was['stop_name']) or 'its stop'}")
 
         order = {lvl: i for i, lvl in enumerate(I.OCCUPANCY_ORDER)}
         for vid in both:
@@ -209,6 +220,7 @@ class Engine:
                 return None
             s = self.snapshots[-1]
             return {
+                "captured_at": pd.Timestamp(s["stamp"]),
                 "df": s["df"].reset_index(drop=True),
                 "pairs": s["pairs"],
                 "stats": pd.DataFrame(self.stats),
