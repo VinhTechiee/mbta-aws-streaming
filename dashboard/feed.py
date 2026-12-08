@@ -24,13 +24,21 @@ TICK_SECONDS = 2
 POLL_SECONDS = 4  # 15 calls/min, under the anonymous limit of 20
 DYNAMO_SECONDS = 10
 RETRY_SECONDS = 15
+NUMBER_COLUMNS = ("latitude", "longitude", "speed", "direction_id", "stop_sequence")
 
 
 def to_frame(records: list[dict[str, Any]]) -> pd.DataFrame:
-    df = pd.DataFrame([r for r in records if r["latitude"] is not None and r["longitude"] is not None])
-    if not df.empty:
-        df["updated_at"] = pd.to_datetime(df["updated_at"], utc=True, errors="coerce")
-    return df
+    """The rows that can be shown: those with a vehicle id, a position and a capture time."""
+    df = pd.DataFrame(
+        [r for r in records if r["vehicle_id"] and r["latitude"] is not None and r["longitude"] is not None]
+    )
+    if df.empty:
+        return df
+    for column in NUMBER_COLUMNS:
+        df[column] = pd.to_numeric(df[column])  # all-missing columns become numbers too
+    for column in ("updated_at", "collected_at"):
+        df[column] = pd.to_datetime(df[column], utc=True, errors="coerce", format="ISO8601")
+    return df.dropna(subset=["collected_at"])
 
 
 class LiveFeed:
@@ -43,6 +51,7 @@ class LiveFeed:
         self.last_ok: float | None = None
         self.last_error: str | None = None
         self.messages = 0  # stream messages or poll responses received
+        self.hidden = 0  # rows of the last response that could not be shown
         # stream state
         self._vehicles: dict[str, dict] = {}
         self._included: dict[tuple[str, str], dict] = {}
@@ -55,16 +64,20 @@ class LiveFeed:
 
     # ---------- helpers ----------
     def _ingest(self, records: list[dict[str, Any]]) -> None:
+        """Hand one successful response to the engine. An empty response is an answer too."""
         df = to_frame(records)
-        if not df.empty:
+        self.hidden = len(records) - len(df)
+        if df.empty:
+            self.engine.reset()
+        else:
             self.engine.ingest(df)
-            self.last_ok = time.time()
-            self.last_error = None
+        self.last_ok = time.time()
+        self.last_error = None
 
     def status(self) -> dict[str, Any]:
         age = None if self.last_ok is None else time.time() - self.last_ok
         return {"mode": self.mode, "interval": self.interval, "connected": self.connected,
-                "age": age, "error": self.last_error, "messages": self.messages}
+                "age": age, "error": self.last_error, "messages": self.messages, "hidden": self.hidden}
 
     # ---------- loops ----------
     def _run(self) -> None:
@@ -144,4 +157,7 @@ class LiveFeed:
                     continue
                 vehicles, included = list(self._vehicles.values()), dict(self._included)
                 self._dirty = False
-            self._ingest(D.parse_vehicles(vehicles, included, D.now_iso()))
+            try:
+                self._ingest(D.parse_vehicles(vehicles, included, D.now_iso()))
+            except Exception as exc:  # this thread must survive, and the page must show why
+                self.last_error = f"{type(exc).__name__}: {exc}"

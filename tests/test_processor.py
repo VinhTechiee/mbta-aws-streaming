@@ -242,6 +242,149 @@ class ValidationAndRetryTests(unittest.TestCase):
         self.assertEqual(len(latest_table.items), 1)
 
 
+def _envelope(payload: dict, **fields: str) -> dict:
+    return {
+        "dataset": "vehicle",
+        "collected_at": "2026-11-29T14:00:05.000Z",
+        "payload": {"id": "v-1", **payload},
+        **fields,
+    }
+
+
+class DataQualityTests(unittest.TestCase):
+    def test_unusable_values_are_nulled_and_the_record_is_kept(self) -> None:
+        bad = {
+            "latitude": "wrong",
+            "longitude": 999,
+            "speed": -1,
+            "bearing": True,
+            "direction_id": 0.5,
+            "current_stop_sequence": "7",
+            "current_status": 5,
+            "label": ["x"],
+        }
+        item = _kinesis_item(
+            json.dumps(_envelope({**bad, "stop_id": "s1", "extra": 1})).encode()
+        )
+        latest = FakeLatestTable()
+        with self.assertLogs(handler.log, level="INFO") as logs:
+            result = handler.process_batch([item], FakeHistoryTable(), latest)
+        self.assertEqual(result, {"batchItemFailures": []})
+        payload = latest.items["v-1"]["payload"]
+        self.assertEqual({name: payload[name] for name in bad}, dict.fromkeys(bad))
+        self.assertEqual((payload["stop_id"], payload["extra"]), ("s1", 1))
+        events = [json.loads(record.getMessage()) for record in logs.records]
+        [nulled] = [e for e in events if e["event"] == "record_fields_nulled"]
+        self.assertEqual(sorted(nulled["fields"]), sorted(bad))
+        self.assertEqual(events[-1]["records_with_nulled_fields"], 1)
+
+    def test_usable_values_are_unchanged(self) -> None:
+        good = {
+            "latitude": 42,
+            "longitude": -71.06,
+            "speed": 0.0,
+            "bearing": 360,
+            "direction_id": 1,
+            "current_stop_sequence": 710,
+            "current_status": "STOPPED_AT",
+            "label": None,
+        }
+        normalized = validator.validate_and_parse_envelope(_envelope(good))
+        self.assertEqual(normalized["nulled_fields"], [])
+        self.assertEqual(
+            normalized["payload"],
+            validator.to_dynamodb_value({"id": "v-1", **good}),
+        )
+
+    def test_source_time_far_ahead_does_not_hold_the_latest_row(self) -> None:
+        def effective(source: str) -> str:
+            envelope = _envelope({}, source_updated_at=source)
+            normalized = validator.validate_and_parse_envelope(envelope)
+            self.assertEqual(normalized["source_updated_at"], source)
+            return normalized["effective_updated_at"]
+
+        self.assertEqual(
+            effective("2026-11-29T14:03:00Z"), "2026-11-29T14:03:00.000000Z"
+        )
+        self.assertEqual(
+            effective("2027-11-29T14:00:00Z"), "2026-11-29T14:00:05.000000Z"
+        )
+
+
+class ReplayIdentityTests(unittest.TestCase):
+    def replay(self, history: FakeHistoryTable, **options: bool) -> dict:
+        raw_bytes = (FIXTURES / "mbta_vehicles_response.synthetic.json").read_bytes()
+        mock_s3 = MagicMock()
+        mock_s3.get_paginator.return_value.paginate.return_value = [
+            {
+                "Contents": [
+                    {
+                        "Key": "raw/vehicle/a.json",
+                        "LastModified": datetime(2026, 11, 29, 14, 0, 6, tzinfo=UTC),
+                    }
+                ]
+            }
+        ]
+        mock_s3.get_object.return_value = {
+            "Body": MagicMock(read=MagicMock(return_value=raw_bytes))
+        }
+        with self.assertLogs(reprocess_raw.log, level="INFO"):
+            reprocess_raw.log.info("probe")
+            return reprocess_raw.reprocess_raw_prefix(
+                bucket="theclouders-raw",
+                prefix="raw/vehicle/",
+                history_table=history,
+                latest_table=FakeLatestTable(),
+                s3_client=mock_s3,
+                **options,
+            )
+
+    def test_object_without_capture_time_is_not_given_a_new_identity(self) -> None:
+        history = FakeHistoryTable()
+        stats = self.replay(history)
+        self.assertEqual(stats["files_without_capture_time"], 1)
+        self.assertEqual(history.items, {})
+
+    def test_upload_time_is_used_only_when_asked_for(self) -> None:
+        history = FakeHistoryTable()
+        stats = self.replay(history, approximate_time=True)
+        self.assertEqual(stats["records_written"], 1)
+        [(_, collected_at)] = history.items
+        self.assertEqual(collected_at, "2026-11-29T14:00:06.000Z")
+
+    def test_dry_run_does_not_report_writes(self) -> None:
+        history = FakeHistoryTable()
+        stats = self.replay(history, approximate_time=True, dry_run=True)
+        self.assertEqual(
+            (stats["records_would_write"], stats["records_written"]), (1, 0)
+        )
+        self.assertEqual(history.items, {})
+
+    def test_command_exits_non_zero_when_the_replay_is_incomplete(self) -> None:
+        argv = ["reprocess_raw", "--bucket", "b", "--history-table", "h"]
+        argv += ["--latest-table", "l"]
+        clean = dict.fromkeys(reprocess_raw.PROBLEM_COUNTS, 0)
+        for stats, code in (
+            (clean, None),
+            ({**clean, "files_without_capture_time": 1}, 1),
+            ({**clean, "records_failed": 1}, 1),
+        ):
+            with (
+                self.subTest(stats=stats),
+                patch.object(sys, "argv", argv),
+                patch("boto3.client"),
+                patch("boto3.resource"),
+                patch.object(reprocess_raw, "reprocess_raw_prefix", return_value=stats),
+                redirect_stdout(io.StringIO()),
+            ):
+                if code is None:
+                    reprocess_raw.main()
+                    continue
+                with self.assertRaises(SystemExit) as raised:
+                    reprocess_raw.main()
+                self.assertEqual(raised.exception.code, code)
+
+
 class ReprocessAndInfraTests(unittest.TestCase):
     def test_reprocess_raw_prefix_replays_idempotently(self) -> None:
         raw_bytes = (FIXTURES / "mbta_vehicles_response.synthetic.json").read_bytes()
@@ -312,6 +455,15 @@ class ReprocessAndInfraTests(unittest.TestCase):
         self.assertEqual(
             resources["ConsumerRole"]["Properties"]["Path"], "/theclouders/mbta/"
         )
+        [policy] = resources["ConsumerRole"]["Properties"]["Policies"]
+        table_actions = [
+            action
+            for statement in policy["PolicyDocument"]["Statement"]
+            for action in statement["Action"]
+            if action.startswith("dynamodb:")
+        ]
+        # The writer only calls put_item; a new call must be granted here too.
+        self.assertEqual(table_actions, ["dynamodb:PutItem"])
 
 
 class HardeningTests(unittest.TestCase):

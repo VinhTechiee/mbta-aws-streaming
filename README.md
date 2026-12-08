@@ -18,7 +18,7 @@ Member 1 polls MBTA V3 vehicle data every minute when the schedule is enabled. T
 Run from the repository root with Python 3.12. The same checks run on GitHub pull requests and pushes to `m1-collector`.
 
 ```sh
-python -m pip install -r requirements-dev.txt
+python -m pip install -r requirements-dev.txt -r dashboard/requirements.txt
 python -m unittest discover -s tests -v
 python -m ruff check --select E4,E7,E9,F,I --target-version py312 producer processor tests scripts capture_vehicle.py
 python -m ruff format --check --target-version py312 producer processor tests scripts capture_vehicle.py
@@ -26,7 +26,7 @@ python scripts/render_console_template.py template.console.json
 cfn-lint --template template.yaml template.console.json infra/m2_processor.yaml infra/bootstrap.yaml monitoring/monitoring.yaml
 ```
 
-Tests use checked-in synthetic fixtures, mocked AWS clients, and in-memory HTTP responses. `template.yaml` is the SAM source. The console template is generated locally from it, with the Lambda ZIP location supplied as parameters.
+Without the dashboard requirements, the tests that need pandas are reported as skipped. Tests use checked-in synthetic fixtures, mocked AWS clients, and in-memory HTTP responses. `template.yaml` is the SAM source. The console template is generated locally from it, with the Lambda ZIP location supplied as parameters.
 
 **Real-Time Public Transportation Data Streaming and Cloud Monitoring on AWS**
 

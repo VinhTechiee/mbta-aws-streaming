@@ -354,8 +354,11 @@ def failed_entries(result, entries):
     return pending
 
 
-def publish(client, stream, records, context=None, *, sleep=None):
+def publish(client, stream, records, context=None, *, sleep=None, progress=None):
+    """Write all records. progress["acknowledged"] counts those Kinesis confirmed,
+    so a caller can report them even when a later write fails."""
     sleep = time.sleep if sleep is None else sleep
+    progress = {"acknowledged": 0} if progress is None else progress
     entries = []
     for record in records:
         try:
@@ -375,7 +378,9 @@ def publish(client, stream, records, context=None, *, sleep=None):
         for attempt in range(1, 5):
             require_time(context, "Kinesis write", KINESIS_CALL_MS)
             result = client.put_records(StreamName=stream, Records=pending)
+            sent = len(pending)
             pending = failed_entries(result, pending)
+            progress["acknowledged"] += sent - len(pending)
             if not pending:
                 break
             emit(
@@ -409,6 +414,7 @@ def collect(s3, kinesis, bucket, stream, key, routes, context=None, fetcher=fetc
     link = url
     while link is not None:
         stage, raw_key = "pagination", None
+        progress = {"acknowledged": 0}
         try:
             url = safe_url(link, url, scope)
             if url in seen or pages >= MAX_PAGES:
@@ -441,7 +447,7 @@ def collect(s3, kinesis, bucket, stream, key, routes, context=None, fetcher=fetc
             doc = json.loads(body)
             records = list(normalize(doc, collected))
             stage = "publish"
-            published = publish(kinesis, stream, records, context)
+            published = publish(kinesis, stream, records, context, progress=progress)
             emit(
                 "page_complete",
                 run_id=run_id,
@@ -457,6 +463,8 @@ def collect(s3, kinesis, bucket, stream, key, routes, context=None, fetcher=fetc
             reason = (
                 str(error) if isinstance(error, CollectionError) else "Operation failed"
             )
+            # Completed pages are already in count; only a failing page adds to it.
+            partial = progress["acknowledged"] if stage == "publish" else 0
             emit(
                 "collection_failed",
                 stage=stage,
@@ -465,8 +473,9 @@ def collect(s3, kinesis, bucket, stream, key, routes, context=None, fetcher=fetc
                 key=raw_key,
                 pages_completed=pages,
                 records_on_completed_pages=count,
+                records_acknowledged_on_failed_page=partial,
             )
-            emit_outcome(False, count)
+            emit_outcome(False, count + partial)
             raise CollectionError(f"Collector {stage}: {reason}") from None
     emit(
         "collection_complete",

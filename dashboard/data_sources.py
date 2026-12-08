@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
 MBTA_URL = "https://api-v3.mbta.com/vehicles"
@@ -24,9 +25,16 @@ DEFAULT_REGION = "ap-southeast-2"
 FRESH_MINUTES = int(os.getenv("FRESH_MINUTES", "10"))
 
 
-def _num(value: Any) -> float | None:
-    """DynamoDB returns Decimal; MBTA returns float or null."""
-    return None if value is None else float(value)
+def _num(value: Any, minimum: float, maximum: float) -> float | None:
+    """DynamoDB returns Decimal; MBTA returns float or null. Anything unusable is None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    number = float(value)
+    return number if minimum <= number <= maximum else None  # False for NaN and infinity
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def to_record(
@@ -35,24 +43,29 @@ def to_record(
     collected_at: str | None = None,
     source_updated_at: str | None = None,
 ) -> dict[str, Any]:
-    """Flatten one vehicle payload (record_schema.md) into a dashboard row."""
+    """Flatten one vehicle payload (record_schema.md) into a dashboard row.
+
+    The processor already nulls bad values, but the table can hold rows written before it
+    did, and direct MBTA mode does not pass through it.
+    """
+    route_id = _text(payload.get("route_id"))
     return {
-        "vehicle_id": payload.get("id"),
-        "label": payload.get("label"),
-        "route_id": payload.get("route_id"),
-        "route_name": payload.get("route_name") or payload.get("route_id"),
-        "current_status": payload.get("current_status"),
-        "trip_headsign": payload.get("trip_headsign"),
-        "stop_name": payload.get("stop_name"),
-        "latitude": _num(payload.get("latitude")),
-        "longitude": _num(payload.get("longitude")),
-        "speed": _num(payload.get("speed")),
-        "direction_id": _num(payload.get("direction_id")),
-        "stop_sequence": _num(payload.get("current_stop_sequence")),
-        "occupancy_status": payload.get("occupancy_status"),
-        "updated_at": updated_at,
-        "collected_at": collected_at,
-        "source_updated_at": source_updated_at,
+        "vehicle_id": _text(payload.get("id")),
+        "label": _text(payload.get("label")),
+        "route_id": route_id,
+        "route_name": _text(payload.get("route_name")) or route_id,
+        "current_status": _text(payload.get("current_status")),
+        "trip_headsign": _text(payload.get("trip_headsign")),
+        "stop_name": _text(payload.get("stop_name")),
+        "latitude": _num(payload.get("latitude"), -90, 90),
+        "longitude": _num(payload.get("longitude"), -180, 180),
+        "speed": _num(payload.get("speed"), 0, 1000),
+        "direction_id": _num(payload.get("direction_id"), 0, 1),
+        "stop_sequence": _num(payload.get("current_stop_sequence"), 0, 1_000_000),
+        "occupancy_status": _text(payload.get("occupancy_status")),
+        "updated_at": _text(updated_at),
+        "collected_at": _text(collected_at),
+        "source_updated_at": _text(source_updated_at),
     }
 
 
@@ -60,7 +73,7 @@ def records_from_dynamodb_items(items: list[dict[str, Any]]) -> list[dict[str, A
     """Convert rows of the M2 `latest` table into dashboard records."""
     return [
         to_record(
-            item.get("payload") or {},
+            item["payload"] if isinstance(item.get("payload"), dict) else {},
             item.get("effective_updated_at"),
             item.get("collected_at"),
             item.get("source_updated_at"),

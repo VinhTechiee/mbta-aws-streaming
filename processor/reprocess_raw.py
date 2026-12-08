@@ -5,32 +5,37 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from processor.dynamo_writer import write_vehicle_observation
-from processor.validator import validate_and_parse_envelope
+from processor.validator import format_utc_millis, validate_and_parse_envelope
 from producer.handler import normalize
 
 log = logging.getLogger(__name__)
 
+# Any of these means the replay is incomplete.
+PROBLEM_COUNTS = ("files_failed", "files_without_capture_time", "records_failed")
+
 
 def _resolve_collected_at(
-    obj_response: dict[str, Any], obj_meta: dict[str, Any]
-) -> str:
-    """Use S3 user metadata 'collected-at' when present, otherwise LastModified."""
-    metadata = obj_response.get("Metadata") or {}
-    collected_at = metadata.get("collected-at")
+    obj_response: dict[str, Any],
+    obj_meta: dict[str, Any],
+    approximate_time: bool = False,
+) -> str | None:
+    """Return the capture time the collector stored in the 'collected-at' metadata.
+
+    It is part of the history key. Without it the original identity is unknown, so
+    return None unless the operator accepts the S3 upload time instead. The time of
+    the replay itself is never used.
+    """
+    collected_at = (obj_response.get("Metadata") or {}).get("collected-at")
     if isinstance(collected_at, str) and collected_at.strip():
         return collected_at.strip()
     last_modified = obj_response.get("LastModified") or obj_meta.get("LastModified")
-    if isinstance(last_modified, datetime):
-        return (
-            last_modified.astimezone(UTC)
-            .isoformat(timespec="milliseconds")
-            .replace("+00:00", "Z")
-        )
-    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    if approximate_time and isinstance(last_modified, datetime):
+        return format_utc_millis(last_modified)
+    return None
 
 
 def reprocess_raw_prefix(
@@ -42,17 +47,21 @@ def reprocess_raw_prefix(
     s3_client: Any,
     dry_run: bool = False,
     history_ttl_days: int | None = None,
+    approximate_time: bool = False,
 ) -> dict[str, int]:
     """Read archived raw JSON:API pages from S3 and replay idempotently to DynamoDB.
 
-    An object that cannot be read or parsed is counted in files_failed and skipped,
-    so one bad page does not stop the replay.
+    An object that cannot be read or parsed is counted in files_failed, and one
+    without a capture time in files_without_capture_time. Both are skipped, so one
+    bad page does not stop the replay.
     """
     stats = {
         "files_scanned": 0,
         "files_failed": 0,
+        "files_without_capture_time": 0,
         "records_seen": 0,
         "records_written": 0,
+        "records_would_write": 0,
         "history_duplicates": 0,
         "records_failed": 0,
     }
@@ -65,8 +74,14 @@ def reprocess_raw_prefix(
             stats["files_scanned"] += 1
             try:
                 response = s3_client.get_object(Bucket=bucket, Key=key)
-                collected_at = _resolve_collected_at(response, obj_meta)
                 doc = json.loads(response["Body"].read().decode("utf-8"))
+                collected_at = _resolve_collected_at(
+                    response, obj_meta, approximate_time
+                )
+                if collected_at is None:
+                    stats["files_without_capture_time"] += 1
+                    log.warning("Skipped %s: no collected-at metadata", key)
+                    continue
                 envelopes = list(normalize(doc, collected_at))
             except Exception:
                 stats["files_failed"] += 1
@@ -77,7 +92,7 @@ def reprocess_raw_prefix(
                 try:
                     normalized = validate_and_parse_envelope(envelope)
                     if dry_run:
-                        stats["records_written"] += 1
+                        stats["records_would_write"] += 1
                         continue
                     outcome = write_vehicle_observation(
                         history_table,
@@ -115,6 +130,12 @@ def main() -> None:
         help="days after collected_at before history items expire; 0 keeps them",
     )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--approximate-time",
+        action="store_true",
+        help="replay objects without collected-at metadata using their S3 upload "
+        "time; this can add history rows beside the originals",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
@@ -128,8 +149,11 @@ def main() -> None:
         s3_client=s3_client,
         dry_run=args.dry_run,
         history_ttl_days=args.history_ttl_days or None,
+        approximate_time=args.approximate_time,
     )
     print(json.dumps(summary, indent=2))
+    if any(summary[name] for name in PROBLEM_COUNTS):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

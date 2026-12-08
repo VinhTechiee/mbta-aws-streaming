@@ -651,6 +651,88 @@ class CollectionTests(unittest.TestCase):
         self.assertNotIn(SECRET, "\n".join(logs.output) + str(caught.exception))
 
 
+class PartialProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.s3, self.kinesis = Mock(), Mock()
+
+    def failed_run(self, fetcher, context=None):
+        """Return the failure log line and the metric line of a failing collection."""
+        output = io.StringIO()
+        with (
+            redirect_stdout(output),
+            self.assertLogs(handler.log, level="INFO") as logs,
+            patch.object(handler.time, "sleep"),
+            self.assertRaises(handler.CollectionError),
+        ):
+            handler.collect(
+                self.s3,
+                self.kinesis,
+                "bucket",
+                "stream",
+                SECRET,
+                "Red",
+                context,
+                fetcher,
+            )
+        [metrics] = [json.loads(line) for line in output.getvalue().splitlines()]
+        return json.loads(logs.output[-1].split(":", 2)[2]), metrics
+
+    def page(self, vehicles, next_link=None):
+        data = [{**DOC["data"][0], "id": f"v{n}"} for n in range(vehicles)]
+        return json.dumps({**DOC, "data": data, "links": {"next": next_link}}).encode()
+
+    def test_records_acknowledged_before_a_failure_are_counted(self):
+        full_batch = kinesis_result(*[ACK] * handler.BATCH_SIZE)
+        cases = {
+            "second batch times out": (
+                41,
+                [full_batch, TimeoutError(SECRET)],
+                handler.BATCH_SIZE,
+            ),
+            "one record is always throttled": (
+                3,
+                [kinesis_result(ACK, THROTTLED, ACK)] + [kinesis_result(THROTTLED)] * 3,
+                2,
+            ),
+        }
+        for name, (vehicles, outcomes, acknowledged) in cases.items():
+            with self.subTest(name):
+                self.kinesis.put_records.side_effect = outcomes
+                failure, metrics = self.failed_run(
+                    Mock(return_value=self.page(vehicles))
+                )
+                self.assertEqual(failure["stage"], "publish")
+                self.assertEqual(failure["records_on_completed_pages"], 0)
+                self.assertEqual(
+                    failure["records_acknowledged_on_failed_page"], acknowledged
+                )
+                self.assertEqual(metrics["CollectionSucceeded"], 0)
+                self.assertEqual(metrics["RecordsPublished"], acknowledged)
+
+    def test_running_out_of_time_between_pages_fails_visibly(self):
+        remaining = [55_000]
+        offsets = iter(range(100, 2_000, 100))
+
+        def slow_request(*_args):
+            remaining[0] -= 10_000
+            return self.page(1, f"/vehicles?page%5Boffset%5D={next(offsets)}"), {}
+
+        context = Mock(
+            aws_request_id="request-id",
+            get_remaining_time_in_millis=lambda: remaining[0],
+        )
+        self.kinesis.put_records.return_value = kinesis_result(ACK)
+        with patch.object(handler, "request_vehicle_page", slow_request):
+            failure, metrics = self.failed_run(handler.fetch, context)
+        self.assertEqual(
+            failure["reason"], "Insufficient Lambda time for MBTA request and archive"
+        )
+        self.assertEqual(failure["pages_completed"], 3)
+        self.assertEqual(self.s3.put_object.call_count, 3)
+        self.assertEqual(metrics["CollectionSucceeded"], 0)
+        self.assertEqual(metrics["RecordsPublished"], 3)
+
+
 class LambdaTests(unittest.TestCase):
     ENV = {
         "RAW_BUCKET": "bucket",

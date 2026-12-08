@@ -30,3 +30,9 @@ Review the change set, then execute it. To get email alerts, add `--parameter-ov
 `…-collector-not-collecting` stays in ALARM while the collector schedule is disabled. That is expected.
 
 To delete it: `aws cloudformation delete-stack --profile mbta-aws --region ap-southeast-2 --stack-name theclouders-mbta-m3-monitoring`
+
+## Reading the record counts
+
+The custom metrics come from log lines (Embedded Metric Format), and CloudWatch can occasionally count one line twice. Seen on this pipeline: on 7 December 2026 at 18:24 UTC the processor's `HistoryInserted` showed 84 with two samples, from one invocation that logged one line saying 42. The collector's `RecordsPublished` did the same twice on 5 December (34 records in total). No record was duplicated: on 7 December the published total, Kinesis `IncomingRecords`, and the DynamoDB write units were all 50,867.
+
+So treat a small gap between stages as a question, not as lost or duplicated data. Compare the metric's `SampleCount` with the Lambda `Invocations` for that minute, and the log lines with Kinesis `IncomingRecords`.

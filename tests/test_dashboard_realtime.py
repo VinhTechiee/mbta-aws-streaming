@@ -1,9 +1,12 @@
-"""Real-time engine: events from snapshot diffs, GPS speed, trails. Skipped without pandas (CI)."""
+"""Real-time engine: events from snapshot diffs, GPS speed, trails. Skipped without pandas."""
 
 import importlib.util
 import sys
 import unittest
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
 
@@ -49,16 +52,10 @@ class EngineTests(unittest.TestCase):
         from realtime import Engine
 
         e = Engine()
-        self.assertTrue(
-            e.ingest(
-                self.snap(
-                    [v("a", 42.350, "STOPPED_AT"), v("b", 42.360), v("gone", 42.30)],
-                    "05:00:05",
-                )
-            )
-        )
+        first = [v("a", 42.350, "STOPPED_AT"), v("b", 42.360), v("gone", 42.30)]
+        self.assertTrue(e.ingest(self.snap(first, "05:00:05")))
         self.assertFalse(
-            e.ingest(self.snap([v("a", 42.350)], "05:00:05")),
+            e.ingest(self.snap(first, "05:00:05")),
             "same snapshot is processed once",
         )
         self.assertEqual(len(e.events), 0, "no events from the first snapshot")
@@ -194,6 +191,171 @@ class EngineTests(unittest.TestCase):
             ("Red Line", "Park Street"),
         )
         self.assertTrue(f._dirty)
+
+
+def item(vid, minute=0, **payload):
+    """A row of the `latest` table as boto3 returns it."""
+    stamp = f"2026-12-08T00:{minute:02d}:00.000Z"
+    base = {
+        "id": vid,
+        "label": vid,
+        "latitude": Decimal("42.3"),
+        "longitude": Decimal("-71.0"),
+        "route_id": "Red",
+        "route_name": "Red Line",
+    }
+    return {
+        "payload": {**base, **payload},
+        "effective_updated_at": stamp,
+        "collected_at": stamp,
+    }
+
+
+@unittest.skipUnless(HAS_PANDAS, "pandas not installed")
+class LiveFeedTests(unittest.TestCase):
+    """What the pipeline can really put in the table, from the feed to the engine."""
+
+    def feed(self, *snapshots):
+        from data_sources import records_from_dynamodb_items
+        from feed import LiveFeed
+        from realtime import Engine
+
+        feed = LiveFeed(Engine())
+        for rows in snapshots:
+            feed._ingest(records_from_dynamodb_items(rows))
+        return feed
+
+    def shown(self, feed):
+        return sorted(feed.engine.view()["df"]["vehicle_id"])
+
+    def test_vehicles_with_missing_text_do_not_break_the_engine(self):
+        import business as B
+        import realtime as R
+
+        nowhere = {"route_id": None, "route_name": None, "label": None}
+        feed = self.feed(
+            [
+                item("a", current_status="IN_TRANSIT_TO", stop_name="Park"),
+                item("b", **nowhere),
+            ],
+            [
+                item("a", 1, current_status="STOPPED_AT"),
+                item("b", 1, **nowhere),
+                item("c", 1, **nowhere),
+            ],
+        )
+        view = feed.engine.view()
+        texts = [event["text"] for event in view["events"]]
+        self.assertIn("a (Red Line) arrived at a stop", texts)
+        self.assertIn("c entered service on (no route)", texts)
+        self.assertFalse([t for t in texts if "nan" in t])
+        self.assertEqual(
+            [R.line_key(route) for route in view["df"]["route_id"]],
+            ["Red", "Bus", "Bus"],
+        )
+        B.scorecard(view["df"], view["pairs"], B.spacing(view["df"]))
+
+    def test_bad_values_hide_one_row_or_field_not_the_whole_refresh(self):
+        feed = self.feed(
+            [
+                item("good"),
+                item("text-position", latitude="wrong"),
+                item("off-the-map", longitude=Decimal("999")),
+                item("bad-extras", speed="fast", direction_id="x", stop_name=7),
+                {"payload": "not an object", "collected_at": "2026-12-08T00:00:00Z"},
+                {**item("no-time"), "collected_at": "yesterday"},
+            ]
+        )
+        self.assertEqual(self.shown(feed), ["bad-extras", "good"])
+        self.assertEqual(feed.status()["hidden"], 4)
+        row = feed.engine.view()["df"].set_index("vehicle_id").loc["bad-extras"]
+        self.assertTrue(row[["speed", "direction_id", "stop_name"]].isna().all())
+
+    def test_empty_response_removes_the_vehicles(self):
+        feed = self.feed([item("a")], [])
+        self.assertIsNone(feed.engine.view())
+        self.assertIsNotNone(feed.status()["age"], "the source did answer")
+        feed = self.feed([item("a")], [item("a", 1, latitude=None)])
+        self.assertIsNone(feed.engine.view(), "nothing left that has a position")
+
+    def test_vehicle_ageing_out_is_removed_while_newest_time_is_unchanged(self):
+        feed = self.feed(
+            [item("old", 0), item("new", 5)],
+            [item("new", 5)],
+        )
+        self.assertEqual(self.shown(feed), ["new"])
+
+    def test_only_recent_data_from_a_connected_source_is_live(self):
+        import insights as I
+        import pandas as pd
+
+        captured = pd.Timestamp("2026-12-08T00:00:00Z")
+
+        def state(seconds, connected=True):
+            now = captured + pd.Timedelta(seconds=seconds)
+            return I.feed_state(captured, now, connected)
+
+        self.assertEqual(state(70), "LIVE")
+        self.assertEqual(state(70, connected=False), "RECONNECTING")
+        self.assertEqual(state(181), "STALE")
+        self.assertEqual(state(181, connected=False), "STALE")
+        self.assertEqual(self.feed([item("a")]).engine.view()["captured_at"], captured)
+
+
+HAS_STREAMLIT = importlib.util.find_spec("streamlit") is not None
+
+
+@unittest.skipUnless(HAS_PANDAS and HAS_STREAMLIT, "streamlit not installed")
+class PageStateTests(unittest.TestCase):
+    """dashboard/app.py itself, with the background feed replaced by fixed rows."""
+
+    def page(self, *snapshots):
+        import streamlit as st
+        from data_sources import records_from_dynamodb_items
+        from feed import LiveFeed
+        from streamlit.testing.v1 import AppTest
+
+        def start(feed):
+            feed.connected = True
+            for rows in snapshots:
+                feed._ingest(records_from_dynamodb_items(rows))
+            return feed
+
+        app_file = Path(__file__).resolve().parents[1] / "dashboard" / "app.py"
+        with patch.object(LiveFeed, "start", start):
+            st.cache_resource.clear()
+            app = AppTest.from_file(str(app_file), default_timeout=90).run()
+        self.assertEqual([e.message for e in app.exception], [])
+        text = " ".join(
+            element.value
+            for kind in (app.markdown, app.caption, app.info, app.warning)
+            for element in kind
+        )
+        return app, text
+
+    def rows(self, seconds_ago):
+        stamp = datetime.now(UTC) - timedelta(seconds=seconds_ago)
+        row = item("a", current_status="IN_TRANSIT_TO")
+        row["collected_at"] = row["effective_updated_at"] = stamp.isoformat()
+        return [row]
+
+    def test_each_data_state_is_labelled(self):
+        _, text = self.page()
+        self.assertIn("Connecting", text)
+
+        app, text = self.page(self.rows(30))
+        self.assertIn("</span>LIVE</span>", text)
+        self.assertIn("measures need action", text)
+
+        app, text = self.page(self.rows(600))
+        self.assertIn("</span>STALE</span>", text)
+        self.assertIn("Not live", text)
+        self.assertIn("No suggestions while the data is old", text)
+        self.assertNotIn("measures need action", text)
+
+        app, text = self.page(self.rows(30), [])
+        self.assertIn("No vehicles right now", text)
+        self.assertEqual(len(app.metric), 0, "the old vehicles are gone")
 
 
 if __name__ == "__main__":

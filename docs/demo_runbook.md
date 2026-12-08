@@ -29,30 +29,60 @@ All four stacks and their resources carry the tags `Project=TheCloudersMBTA` and
 
 ## Demo day quick reference
 
-**Start** (the schedule is already enabled; section 0 defines the variables and functions):
+### Final demo checklist
+
+Before the demo:
+
+- [ ] A Python 3.12 environment with both requirement files. The global Python on the demo laptop is not enough: the guard needs `cfn-lint`, and the dashboard needs Streamlit and pandas.
+
+  ```powershell
+  py -3.12 -m venv .venv; .\.venv\Scripts\Activate.ps1
+  python -m pip install -r requirements-dev.txt -r dashboard/requirements.txt
+  ```
+
+- [ ] `aws login --profile mbta-aws`, then the [section 0](#0-session-variables-and-account-check) block. `Confirm-MbtaAccount -NoBuild` prints *Verified the approved MBTA account …*.
+- [ ] The four stacks are complete, the schedule is `ENABLED`, and all six alarms are `OK` (the **Start** commands below).
+- [ ] The change set `mbta-disable-schedule-after-demo` on `theclouders-mbta-dev` is `AVAILABLE`. It was prepared on 5 December 2026 to stop the schedule after the demo. **Do not execute it before the demo.**
+- [ ] The Streamlit caption says *Source: DynamoDB `theclouders-mbta-m2-dev-latest` (ap-southeast-2)*, the vehicle count is above 0, and the newest position is less than 2 minutes old.
+- [ ] Browser tabs are open: the CloudFormation stack list, the CloudWatch dashboard `theclouders-mbta-m3-monitoring-pipeline`, the raw S3 bucket, the `latest` DynamoDB table, and Streamlit.
+- [ ] The demo time is outside 01:00–05:00 Boston time (13:00–17:00 in Vietnam). MBTA runs almost no service then, so the map would be nearly empty.
+
+During the demo, follow the order in [section 7](#7-present-the-dashboard).
+
+After the demo:
+
+- [ ] Stop Streamlit and stop the schedule (**Stop** below). The last command prints `DISABLED`.
+- [ ] Within 5 minutes, `…-collector-not-collecting` goes to ALARM. That is expected.
+- [ ] Follow the [cost cleanup plan](cost_cleanup_plan.md). Delete stacks only with the account owner's approval.
+
+**Start.** The schedule is already enabled. Section 0 defines the variables and functions.
 
 ```powershell
 'theclouders-mbta-artifacts', 'theclouders-mbta-dev', 'theclouders-mbta-m2-dev', 'theclouders-mbta-m3-monitoring' |
   ForEach-Object { aws cloudformation describe-stacks --stack-name $_ @MbtaAws --query 'Stacks[0].[StackName,StackStatus]' --output text }
 aws scheduler get-schedule --name theclouders-mbta-dev-vehicles --group-name theclouders-mbta-dev-vehicles @MbtaAws --query State --output text
 aws cloudwatch describe-alarms --alarm-name-prefix theclouders-mbta-m3-monitoring @MbtaAws --query 'MetricAlarms[].[AlarmName,StateValue]' --output table
+aws cloudformation list-change-sets --stack-name theclouders-mbta-dev @MbtaAws --query 'Summaries[].[ChangeSetName,ExecutionStatus]' --output table
 $env:SOURCE = 'dynamodb'; $env:AWS_PROFILE = 'mbta-aws'
 streamlit run dashboard/app.py
 ```
 
 If the schedule shows `DISABLED`, run `Set-MbtaSchedule ENABLED` and wait two minutes before presenting.
 
-**Stop, right after the demo:** press Ctrl+C in the Streamlit window, then:
+**Stop, right after the demo.** Press Ctrl+C in the Streamlit window, then run:
 
 ```powershell
-Set-MbtaSchedule DISABLED
+Invoke-ReviewedChangeSet theclouders-mbta-dev stack-update-complete mbta-disable-schedule-after-demo
+aws scheduler get-schedule --name theclouders-mbta-dev-vehicles --group-name theclouders-mbta-dev-vehicles @MbtaAws --query State --output text
 ```
 
-Type `yes` when the change set shows one `Modify` row for `Schedule`. The command prints `DISABLED` when done. The Kinesis shard still costs about US$0.44 a day until the stacks are deleted ([section 9](#9-cost-and-cleanup)).
+The table must show exactly one row: `Modify | Schedule | AWS::Scheduler::Schedule | False`. Type `yes`, and the last command prints `DISABLED`. If the change set is gone, run `Set-MbtaSchedule DISABLED` instead; any other update to the stack removes it. Without the section 0 functions, use the [plain commands in the cost cleanup plan](cost_cleanup_plan.md#1-stop-the-schedule-right-after-the-demo).
+
+The Kinesis shard still costs about US$0.44 a day until the stacks are deleted ([section 9](#9-cost-and-cleanup)).
 
 ## 0. Session, variables, and account check
 
-You need AWS CLI v2, SAM CLI, and Python 3.12 with `requirements-dev.txt` installed. Before deploying any change, run the [local checks](../README.md#local-verification). The collector build in `.aws-sam/build/` must exist; on a fresh clone, run `sam build --template-file template.yaml --no-cached` first.
+You need AWS CLI v2 and Python 3.12 with `requirements-dev.txt` installed; the deployment guard imports `cfn-lint` from it. SAM CLI is needed only to deploy the collector (section 2). Before deploying any change, run the [local checks](../README.md#local-verification). A collector deployment also needs the build in `.aws-sam/build/`; on a fresh clone, run `sam build --template-file template.yaml --no-cached` first. Starting and stopping the schedule does not need the build.
 
 ```powershell
 aws login --profile mbta-aws                       # only if the session has expired
@@ -63,33 +93,45 @@ $Artifacts   = "theclouders-mbta-artifacts-$MbtaAccount-ap-southeast-2"
 $RawBucket   = "theclouders-mbta-dev-$MbtaAccount-ap-southeast-2-raw"
 $ApiKey      = 'ApiKeyParameter=/theclouders/mbta/api-key'
 
-function Confirm-MbtaAccount {
-    python scripts/verify_deployment_account.py --expected-account $MbtaAccount --check-build
+# -NoBuild skips the check of .aws-sam/build, for commands that do not deploy the collector build.
+function Confirm-MbtaAccount([switch]$NoBuild) {
+    $Build = if ($NoBuild) { @() } else { @('--check-build') }
+    python scripts/verify_deployment_account.py --expected-account $MbtaAccount @Build
     if ($LASTEXITCODE -ne 0) { throw 'Deployment guard failed. Stop.' }
 }
 
-# Show the newest change set CloudFormation prepared for a stack, then run it only after you type yes.
-function Invoke-ReviewedChangeSet([string]$Stack, [string]$Wait) {
-    $ChangeSet = aws cloudformation list-change-sets --stack-name $Stack @MbtaAws `
-        --query "sort_by(Summaries[?ExecutionStatus=='AVAILABLE'], &CreationTime)[-1].ChangeSetId" --output text
-    if (-not $ChangeSet -or $ChangeSet -eq 'None') { Write-Host "No change set to execute on $Stack."; return }
-    aws cloudformation describe-change-set --change-set-name $ChangeSet @MbtaAws `
+# Show a change set (by default the newest one CloudFormation prepared for the stack),
+# then run it only after you type yes.
+function Invoke-ReviewedChangeSet([string]$Stack, [string]$Wait, [string]$ChangeSet) {
+    if (-not $ChangeSet) {
+        $ChangeSet = aws cloudformation list-change-sets --stack-name $Stack @MbtaAws `
+            --query "sort_by(Summaries[?ExecutionStatus=='AVAILABLE'], &CreationTime)[-1].ChangeSetId" --output text
+        if (-not $ChangeSet -or $ChangeSet -eq 'None') { Write-Host "No change set to execute on $Stack."; return }
+    }
+    aws cloudformation describe-change-set --stack-name $Stack --change-set-name $ChangeSet @MbtaAws `
         --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output table
-    if ((Read-Host "Execute this change set on $Stack? Type yes") -ne 'yes') { throw 'Not executed.' }
-    aws cloudformation execute-change-set --change-set-name $ChangeSet @MbtaAws
+    if ($LASTEXITCODE -ne 0) { throw "Change set $ChangeSet was not found on $Stack." }
+    if ((Read-Host "Execute this change set on ${Stack}? Type yes") -ne 'yes') { throw 'Not executed.' }
+    aws cloudformation execute-change-set --stack-name $Stack --change-set-name $ChangeSet @MbtaAws
+    if ($LASTEXITCODE -ne 0) { throw "CloudFormation did not start change set $ChangeSet." }
     aws cloudformation wait $Wait --stack-name $Stack @MbtaAws
     if ($LASTEXITCODE -ne 0) { throw "$Stack did not reach the expected state." }
 }
 
 # Enable or disable the one-minute collector schedule through a reviewed change set.
+# The change set reuses the deployed template and every other parameter, so only the
+# schedule's State changes: no code is redeployed and no SAM build is needed.
 function Set-MbtaSchedule([ValidateSet('ENABLED', 'DISABLED')][string]$State) {
-    Confirm-MbtaAccount
-    sam deploy --template-file .aws-sam/build/template.yaml @MbtaAws `
-      --stack-name theclouders-mbta-dev --s3-bucket $Artifacts --s3-prefix mbta/collector/dev `
-      --capabilities CAPABILITY_NAMED_IAM --tags @MbtaTags `
-      --parameter-overrides "TheCloudersAccountId=$MbtaAccount" "ScheduleState=$State" $ApiKey `
-      --no-execute-changeset --no-fail-on-empty-changeset
-    Invoke-ReviewedChangeSet theclouders-mbta-dev stack-update-complete
+    Confirm-MbtaAccount -NoBuild
+    $Name = "mbta-schedule-$($State.ToLower())-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    aws cloudformation create-change-set --stack-name theclouders-mbta-dev --change-set-name $Name @MbtaAws `
+      --use-previous-template --capabilities CAPABILITY_NAMED_IAM `
+      --parameters "ParameterKey=ScheduleState,ParameterValue=$State" 'ParameterKey=TheCloudersAccountId,UsePreviousValue=true' `
+        'ParameterKey=RouteIds,UsePreviousValue=true' 'ParameterKey=ApiKeyParameter,UsePreviousValue=true' `
+      --tags 'Key=Project,Value=TheCloudersMBTA' 'Key=Environment,Value=dev' --query Id --output text
+    aws cloudformation wait change-set-create-complete --stack-name theclouders-mbta-dev --change-set-name $Name @MbtaAws
+    if ($LASTEXITCODE -ne 0) { throw "Change set $Name failed. If the schedule is already $State, there is nothing to change." }
+    Invoke-ReviewedChangeSet theclouders-mbta-dev stack-update-complete $Name
     aws scheduler get-schedule --name theclouders-mbta-dev-vehicles --group-name theclouders-mbta-dev-vehicles @MbtaAws --query State --output text
 }
 ```
@@ -227,7 +269,9 @@ Set-MbtaSchedule ENABLED     # start: only after stages A to E pass
 Set-MbtaSchedule DISABLED    # stop: right after the demo
 ```
 
-Each call shows a change set with one `Modify` row for `Schedule` and no replacement; type `yes` to apply it. The function prints the schedule state at the end. After enabling, `…-collector-not-collecting` returns to OK within 5 minutes; after disabling, it goes to ALARM, which is expected.
+Each call creates a change set from the deployed template, changing only the `ScheduleState` parameter. The change set shows one `Modify` row for `Schedule` with no replacement; type `yes` to apply it. No code is redeployed, so neither a SAM build nor a local code change can slip in. The function prints the schedule state at the end. If the schedule is already in the requested state, the change set fails with *didn't contain changes*, and nothing changes. After enabling, `…-collector-not-collecting` returns to OK within 5 minutes. After disabling, it goes to ALARM, which is expected.
+
+For the demo, the stop change set `mbta-disable-schedule-after-demo` was prepared in advance; see the [quick reference](#demo-day-quick-reference).
 
 ## 7. Present the dashboard
 
@@ -290,24 +334,12 @@ Estimates at Sydney list prices for the observed load (37 to 39 vehicles a minut
 | State | What costs money | About |
 | --- | --- | --- |
 | Running (schedule enabled) | Kinesis shard US$0.44 a day, DynamoDB writes about US$0.16 a day, plus small Lambda, S3, CloudWatch, and Scheduler charges | US$0.65 to US$0.80 a day (US$20 to US$24 a month) |
-| Paused (`Set-MbtaSchedule DISABLED`) | The Kinesis shard, alarms, and stored data | About US$0.45 to US$0.50 a day |
+| Paused (schedule disabled) | The Kinesis shard, alarms, and stored data | About US$0.45 to US$0.50 a day |
 | Stacks deleted | Retained tables and buckets (storage only) | Cents a month |
 
 The AWS account's budget is shared with ThinkAlpha; running the pipeline continuously costs more than a US$10 monthly budget.
 
-**Remove the running cost** after the project is graded: stop the schedule, then delete the stacks in reverse order. Run each pair only after the previous one finished. Deleting a stack is destructive; get the owner's approval first.
-
-```powershell
-Set-MbtaSchedule DISABLED
-aws cloudformation delete-stack --stack-name theclouders-mbta-m3-monitoring @MbtaAws
-aws cloudformation wait stack-delete-complete --stack-name theclouders-mbta-m3-monitoring @MbtaAws
-aws cloudformation delete-stack --stack-name theclouders-mbta-m2-dev @MbtaAws
-aws cloudformation wait stack-delete-complete --stack-name theclouders-mbta-m2-dev @MbtaAws
-aws cloudformation delete-stack --stack-name theclouders-mbta-dev @MbtaAws
-aws cloudformation wait stack-delete-complete --stack-name theclouders-mbta-dev @MbtaAws
-```
-
-The two DynamoDB tables, the raw bucket, and the artifact stack's bucket are retained on purpose. Delete them by hand, with the owner's approval, only when nobody needs the data. The artifact bucket holds a few megabytes of code, which costs cents a month, so it can stay for a later redeployment.
+The [cost cleanup plan](cost_cleanup_plan.md) lists what keeps costing money, what can stay, and how to remove the rest after the demo: stop the schedule first, then, with the account owner's approval, delete the stacks in reverse order.
 
 ## Deployment record
 
@@ -370,4 +402,18 @@ The schedule was enabled at 02:28 UTC. Its first nine runs (02:28 to 02:36 UTC) 
 | DLQ | Empty |
 | Stacks | `theclouders-mbta-artifacts` `CREATE_COMPLETE`, `theclouders-mbta-dev` `UPDATE_COMPLETE`, `theclouders-mbta-m2-dev` `CREATE_COMPLETE`, `theclouders-mbta-m3-monitoring` `CREATE_COMPLETE` |
 
-The schedule was left enabled for the demo rehearsal. Stop it right after the demo with `Set-MbtaSchedule DISABLED`.
+The schedule was left enabled for the demo rehearsal.
+
+### Demo preparation check (5 December 2026, 02:55 to 03:20 UTC)
+
+No stack was deployed or updated, and the schedule stayed `ENABLED`.
+
+| Item | Observed |
+| --- | --- |
+| Dashboard in a browser | Streamlit with `SOURCE=dynamodb` and `AWS_PROFILE=mbta-aws`, opened in headless Chromium. Caption *Source: DynamoDB `theclouders-mbta-m2-dev-latest` (ap-southeast-2)*. First load: 38 vehicles, 3 routes, newest position 63 s old. 70 s later, after the next collector run: 39 vehicles, newest position 15 s old, 72 % of positions under 60 s old. Vehicle dots and trails on the map; the event feed listed bunching on bus route 1 and Red and Orange Line departures. 0 console errors, 0 failed requests, no Streamlit error or warning |
+| Map background | In headless Chromium, the Carto street map loaded its style but drew no street tiles, so vehicles appeared on a dark background. Headless browsers often lack WebGL, so this is probably not an app fault. **Check the street map in a normal browser before presenting** |
+| Stop command | Change set `mbta-disable-schedule-after-demo` created on `theclouders-mbta-dev` and **not executed**: one row, `Modify` `Schedule` (`AWS::Scheduler::Schedule`), property `State`, replacement `False`; `ScheduleState` `DISABLED`; other parameters and the template unchanged. `Invoke-ReviewedChangeSet` was run against it and declined at the prompt; the schedule stayed `ENABLED` |
+| Deployment guard | Passes with and without `--check-build` |
+| Earlier bootstrap stacks | `theclouders-bootstrap-identity-dev` and `theclouders-mbta-bootstrap-dev` are from a first bootstrap attempt on 30 November 2026. The four MBTA stacks do not use them ([details](cost_cleanup_plan.md#earlier-bootstrap-stacks)) |
+
+Stop the schedule right after the demo with the **Stop** commands in the [quick reference](#demo-day-quick-reference).

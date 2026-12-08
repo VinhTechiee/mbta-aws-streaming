@@ -8,6 +8,7 @@ import pandas as pd
 BOSTON = "America/New_York"
 BUNCH_METERS = 250  # two vehicles closer than this, same route and direction, both moving
 STALE_SECONDS = 120  # a position older than this when collected is "stale"
+FEED_STALE_SECONDS = 180  # data captured longer ago than this is not live (three missed one-minute collections)
 
 OCCUPANCY_ORDER = [
     "MANY_SEATS_AVAILABLE",
@@ -20,9 +21,21 @@ OCCUPANCY_ORDER = [
 CROWDED = set(OCCUPANCY_ORDER[2:])
 
 
+def text(value) -> str | None:
+    """A non-empty string, or None. pandas can mark missing text as NaN, which is truthy."""
+    return value if isinstance(value, str) and value else None
+
+
+def feed_state(captured_at: pd.Timestamp, now: pd.Timestamp, connected: bool) -> str:
+    """Whether the data on screen may be read as current: LIVE, RECONNECTING or STALE."""
+    if pd.isna(captured_at) or (now - captured_at).total_seconds() > FEED_STALE_SECONDS:
+        return "STALE"
+    return "LIVE" if connected else "RECONNECTING"
+
+
 def mode(route_id: str | None) -> str:
     """Kind of service from the MBTA route id (the record carries no route type)."""
-    r = route_id or ""
+    r = text(route_id) or ""
     if not r:
         return "No route"
     if r.startswith("CR-"):
@@ -103,8 +116,8 @@ def bunching(df: pd.DataFrame, meters: float = BUNCH_METERS) -> pd.DataFrame:
                 "route": route,
                 "mode": g["mode"].iloc[a],
                 "direction_id": int(direction),
-                "vehicle_a": g["label"].iloc[a] or g["vehicle_id"].iloc[a],
-                "vehicle_b": g["label"].iloc[b] or g["vehicle_id"].iloc[b],
+                "vehicle_a": text(g["label"].iloc[a]) or g["vehicle_id"].iloc[a],
+                "vehicle_b": text(g["label"].iloc[b]) or g["vehicle_id"].iloc[b],
                 "distance_m": round(float(dist)),
                 "latitude": (lat[a] + lat[b]) / 2,
                 "longitude": (lon[a] + lon[b]) / 2,

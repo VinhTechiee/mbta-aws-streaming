@@ -7,7 +7,7 @@ This page records what Member 3 built, how it connects to Member 1 and Member 2,
 | Part | Where | What it does |
 | --- | --- | --- |
 | Live dashboard | [dashboard/](../dashboard/) | One-page Streamlit dashboard with a dark theme. It shows what is happening on the network and what to do about it: a headline, live numbers, a map with a live event stream, a scorecard against targets, and ranked actions. A background feed brings in data every 2–4 s, and the screen redraws every 2 s. |
-| Cloud monitoring | [monitoring/](../monitoring/) | CloudFormation for one CloudWatch dashboard and three email alarms. |
+| Cloud monitoring | [monitoring/](../monitoring/) | CloudFormation for one CloudWatch dashboard, six alarms, and the SNS topic they notify. |
 | Test | [tests/test_dashboard.py](../tests/test_dashboard.py) | Checks that a DynamoDB `latest` item becomes a correct dashboard row. |
 
 ```text
@@ -144,17 +144,16 @@ Because there is no `route_type`, the "route type" filter became a route filter.
 
 ## How it was checked
 
-- All unit tests pass: `python -m unittest discover -s tests`, 68 tests including 13 new dashboard tests. The 11 tests that need pandas are skipped in CI, which does not install pandas.
+- All unit tests pass: `python -m unittest discover -s tests`, 68 tests including 13 new dashboard tests. At the time, CI did not install pandas and skipped the 11 tests that need it; CI now installs the dashboard requirements.
 - `cfn-lint` passes on `monitoring/monitoring.yaml`.
 - CI's code checks (`ruff check` and `ruff format --check` on `tests/`) pass.
 - The page was rendered with Streamlit's test runner against the live MBTA API, with every Dig deeper section open, with no errors. On a test at 04:18 Boston time it showed 68 vehicles on 26 routes, with the newest position 4 s old.
 
-**Not yet checked:** `SOURCE=dynamodb` against the real AWS table, and deploying the monitoring stack. Both need the Member 1 and Member 2 stacks running in the shared account.
+**Checked later, on 5 December 2026:** the monitoring stack was deployed and the dashboard ran with `SOURCE=dynamodb` against the real table. See the [deployment record](demo_runbook.md#deployment-record).
 
 ## Next steps
 
-1. When Member 1 and Member 2 have deployed and the collector has run once, run the dashboard with `SOURCE=dynamodb` and compare its vehicle count with `mbta` mode.
-2. Deploy the monitoring stack and confirm the SNS email subscription.
-3. Optional: host the dashboard online. The quickest way is Streamlit Community Cloud, which deploys `dashboard/app.py` from the GitHub repo. On AWS, use a small EC2 instance, or ECS behind an Application Load Balancer, with an IAM role that allows only `dynamodb:Scan` on the `latest` table. Avoid App Runner: community reports say it does not support WebSockets, which Streamlit needs.
-4. Optional: use the `history` table for time-of-day trends, such as rush hour against overnight, and the real gap in minutes between vehicles on each route.
-5. Optional: publish bunching and silent vehicles as CloudWatch custom metrics with alarms, so the team is alerted without opening the dashboard.
+1. Check that an alert email arrives. One address was subscribed to the alerts topic and confirmed on 8 December 2026; no alarm has fired since, so no alert email has been seen yet.
+2. Optional: host the dashboard online. The quickest way is Streamlit Community Cloud, which deploys `dashboard/app.py` from the GitHub repo. On AWS, use a small EC2 instance, or ECS behind an Application Load Balancer, with an IAM role that allows only `dynamodb:Scan` on the `latest` table. Avoid App Runner: community reports say it does not support WebSockets, which Streamlit needs.
+3. Optional: use the `history` table for time-of-day trends, such as rush hour against overnight, and the real gap in minutes between vehicles on each route.
+4. Optional: publish bunching and silent vehicles as CloudWatch custom metrics with alarms, so the team is alerted without opening the dashboard.

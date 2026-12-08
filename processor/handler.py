@@ -98,12 +98,21 @@ def process_batch(
     duplicate_count = 0
     latest_updated_count = 0
     invalid_count = 0
+    nulled_count = 0
 
     for item in records:
         sequence = sequence_number(item)
         try:
             envelope = decode_kinesis_record(item)
             normalized = validate_and_parse_envelope(envelope)
+            if normalized["nulled_fields"]:
+                nulled_count += 1
+                emit(
+                    "record_fields_nulled",
+                    run_id=run_id,
+                    sequence=sequence,
+                    fields=normalized["nulled_fields"],
+                )
             outcome = write_vehicle_observation(
                 history_table,
                 latest_table,
@@ -144,6 +153,7 @@ def process_batch(
         history_duplicates=duplicate_count,
         latest_updated=latest_updated_count,
         invalid=invalid_count,
+        records_with_nulled_fields=nulled_count,
         failed=len(failures),
     )
     emit_metrics(

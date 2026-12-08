@@ -1,4 +1,4 @@
-"""Business metrics: excess wait, slow zones, status. Skipped without pandas (CI)."""
+"""Business metrics: excess wait, slow zones, status. Skipped without pandas."""
 
 import importlib.util
 import sys

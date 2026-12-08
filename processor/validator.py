@@ -5,9 +5,36 @@ from __future__ import annotations
 import base64
 import json
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+
+# Optional payload fields that consumers compute with. A value of another type or
+# outside its range is stored as null, so one bad value cannot break a consumer and
+# the rest of the observation is kept. The raw S3 page still holds the original.
+NUMBER_FIELDS = {
+    # name: (minimum, maximum, whole numbers only)
+    "latitude": (-90, 90, False),
+    "longitude": (-180, 180, False),
+    "speed": (0, 1000, False),
+    "bearing": (0, 360, False),
+    "direction_id": (0, 1, True),
+    "current_stop_sequence": (0, 1_000_000, True),
+}
+TEXT_FIELDS = (
+    "label",
+    "current_status",
+    "occupancy_status",
+    "revenue_status",
+    "trip_id",
+    "stop_id",
+    "route_name",
+    "trip_headsign",
+    "stop_name",
+)
+# A source time further ahead of the capture time than this is not used for
+# freshness: it would hold the latest-state row against every later observation.
+MAX_SOURCE_LEAD = timedelta(minutes=5)
 
 
 class ValidationError(ValueError):
@@ -77,6 +104,30 @@ def to_dynamodb_value(value: Any) -> Any:
     )
 
 
+def _is_valid_number(value: Any, minimum: int, maximum: int, whole: bool) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    # The range comparison is False for NaN and infinity.
+    return minimum <= value <= maximum and (not whole or value == int(value))
+
+
+def clean_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Return a copy with unusable optional values set to null, and their names."""
+    cleaned = dict(payload)
+    nulled = [
+        name
+        for name, rule in NUMBER_FIELDS.items()
+        if cleaned.get(name) is not None and not _is_valid_number(cleaned[name], *rule)
+    ]
+    nulled += [
+        name
+        for name in TEXT_FIELDS
+        if cleaned.get(name) is not None and not isinstance(cleaned[name], str)
+    ]
+    cleaned.update(dict.fromkeys(nulled))
+    return cleaned, nulled
+
+
 def validate_and_parse_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
     """Validate an MBTA vehicle contract envelope and normalize UTC timestamps."""
     if envelope.get("dataset") != "vehicle":
@@ -97,13 +148,16 @@ def validate_and_parse_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
 
     source_raw = envelope.get("source_updated_at")
     source_dt = parse_offset_aware_iso8601(source_raw)
-    effective_dt = source_dt if source_dt is not None else collected_dt
+    effective_dt = collected_dt
+    if source_dt is not None and source_dt - collected_dt <= MAX_SOURCE_LEAD:
+        effective_dt = source_dt
 
     route_id = payload.get("route_id")
     if route_id is not None and not isinstance(route_id, str):
         raise ValidationError("Expected 'payload.route_id' to be a string or null")
     partition_key = route_id if isinstance(route_id, str) and route_id else vehicle_id
 
+    payload, nulled_fields = clean_payload(payload)
     return {
         "dataset": "vehicle",
         "vehicle_id": vehicle_id,
@@ -113,4 +167,5 @@ def validate_and_parse_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
         "source_updated_at": source_raw if source_dt is not None else None,
         "effective_updated_at": format_utc_micros(effective_dt),
         "payload": to_dynamodb_value(payload),
+        "nulled_fields": nulled_fields,
     }

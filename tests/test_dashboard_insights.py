@@ -1,4 +1,4 @@
-"""Dashboard analysis (bunching, crowding, data age). Skipped where pandas is not installed (CI)."""
+"""Dashboard analysis (bunching, crowding, data age). Skipped where pandas is not installed."""
 
 import importlib.util
 import sys

@@ -7,9 +7,9 @@ For the DynamoDB table schemas and query patterns handed over to Member 3, see [
 ## Module Layout
 
 - [handler.py](handler.py) — Lambda entry point (`processor.handler.lambda_handler`), structured JSON logging, CloudWatch metrics in namespace `TheCloudersMBTA/Processor` (`RecordsReceived`, `HistoryInserted`, `LatestUpdated`, `RecordsInvalid`, `RecordsFailed`), and `ReportBatchItemFailures` response. An invalid record is reported as a failed item; the event source mapping retries it twice, then sends its shard and sequence details to the DLQ and moves on.
-- [validator.py](validator.py) — Strict Base64/UTF-8/JSON decoding, envelope validation, UTC normalization, and `Decimal` conversion.
+- [validator.py](validator.py) — Strict Base64/UTF-8/JSON decoding, envelope validation, UTC normalization, and `Decimal` conversion. Unusable optional values are stored as `null`; see [what the processor stores](../docs/record_schema.md#what-the-processor-stores).
 - [dynamo_writer.py](dynamo_writer.py) — Idempotent conditional writes to `history` and freshness-guarded upserts to `latest`. History items carry `expires_at` (epoch seconds, `HISTORY_TTL_DAYS` after `collected_at`, default 7), which DynamoDB TTL uses to delete them.
-- [reprocess_raw.py](reprocess_raw.py) — CLI to replay archived raw JSON:API pages from Member 1's S3 bucket into DynamoDB. An unreadable object is counted in `files_failed` and skipped.
+- [reprocess_raw.py](reprocess_raw.py) — CLI to replay archived raw JSON:API pages from Member 1's S3 bucket into DynamoDB. See [replay rules](#replay-rules).
 
 ## Local Verification & Packaging
 
@@ -57,3 +57,11 @@ python -m processor.reprocess_raw `
   --history-table theclouders-mbta-m2-dev-history `
   --latest-table theclouders-mbta-m2-dev-latest
 ```
+
+### Replay rules
+
+- The history key is `(vehicle_id, collected_at)`. The replay takes `collected_at` from the object's `collected-at` metadata, which the collector writes, so replaying a page adds no second row.
+- An object without that metadata is skipped and counted in `files_without_capture_time`. `--approximate-time` replays it with its S3 upload time instead, which can add rows beside the originals. The time of the replay is never used.
+- An object that cannot be read or parsed is counted in `files_failed` and skipped.
+- `--dry-run` writes nothing and counts `records_would_write`.
+- The command exits with status 1 if any file or record was skipped or failed.

@@ -54,8 +54,39 @@ class DashboardRecordTests(unittest.TestCase):
         self.assertIsNone(record["route_id"])
         self.assertIsNone(record["route_name"])
 
+    def test_values_of_the_wrong_type_or_range_become_none(self):
+        payload = {
+            **LATEST_ITEM["payload"],
+            "latitude": "wrong",
+            "longitude": Decimal("999"),
+            "speed": float("nan"),
+            "direction_id": True,
+            "current_stop_sequence": -1,
+            "current_status": 5,
+            "label": "",
+        }
+        [record] = records_from_dynamodb_items([{**LATEST_ITEM, "payload": payload}])
+        for field in (
+            "latitude",
+            "longitude",
+            "speed",
+            "direction_id",
+            "stop_sequence",
+            "current_status",
+            "label",
+        ):
+            self.assertIsNone(record[field], field)
+        [record] = records_from_dynamodb_items([{"payload": ["not", "an", "object"]}])
+        self.assertIsNone(record["vehicle_id"])
+
 
 class DashboardConfigTests(unittest.TestCase):
+    def test_requirements_can_sign_in_with_an_aws_login_profile(self):
+        # Without the crt extra, boto3 raises MissingDependencyException for such profiles.
+        root = Path(__file__).resolve().parents[1]
+        for name in ("requirements-dev.txt", "dashboard/requirements.txt"):
+            self.assertIn("boto3[crt]", (root / name).read_text(encoding="utf-8"), name)
+
     def test_route_filter_and_table_come_from_the_environment(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(data_sources.mbta_params(), {"include": "route,trip,stop"})
